@@ -25,6 +25,7 @@ import 'dart:math';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../widgets/action_buttons.dart';
+import 'coordinate_validator.dart';
 
 /// Service for persistent key-value storage with graceful error recovery.
 ///
@@ -66,6 +67,7 @@ class LocalStorageService {
   Future<List<TripRecord>> readTripHistory() async {
     try {
       final preferences = await SharedPreferences.getInstance();
+      await preferences.reload();
       final raw = preferences.getString(_tripHistoryKey);
       if (raw == null || raw.isEmpty) {
         return [];
@@ -120,6 +122,7 @@ class LocalStorageService {
     int? startedAtMs,
     double? cachedLat,
     double? cachedLng,
+    int? cachedLocationAtMs,
     bool? isEscalated,
     bool? wasExtended,
   }) async {
@@ -128,22 +131,77 @@ class LocalStorageService {
       await prefs.remove(_activeTripKey);
       return;
     }
-    double? finalLat = cachedLat;
-    double? finalLng = cachedLng;
+
+    final incomingCoordValidation = validateCoordinates(cachedLat, cachedLng);
+    double? finalLat = incomingCoordValidation.isValid
+        ? incomingCoordValidation.latitude
+        : null;
+    double? finalLng = incomingCoordValidation.isValid
+        ? incomingCoordValidation.longitude
+        : null;
+    int? finalCachedLocationAtMs = incomingCoordValidation.isValid
+        ? (cachedLocationAtMs ?? DateTime.now().millisecondsSinceEpoch)
+        : null;
+    String? finalCachedLocationTripId =
+        (incomingCoordValidation.isValid && tripId != null && tripId.isNotEmpty)
+        ? tripId
+        : null;
+
+    String? finalTripId = tripId;
     bool? finalSuppress = suppressArrivalUntilExit;
     bool? finalEscalated = isEscalated;
     bool? finalExtended = wasExtended;
 
     try {
+      await prefs.reload();
       final raw = prefs.getString(_activeTripKey);
       if (raw != null) {
         final existing = jsonDecode(raw) as Map<String, dynamic>;
-        finalLat = finalLat ?? (existing['cachedLat'] as num?)?.toDouble();
-        finalLng = finalLng ?? (existing['cachedLng'] as num?)?.toDouble();
-        finalSuppress =
-            finalSuppress ?? (existing['suppressArrivalUntilExit'] as bool?);
-        finalEscalated = finalEscalated ?? (existing['isEscalated'] as bool?);
-        finalExtended = finalExtended ?? (existing['wasExtended'] as bool?);
+        final existingActive = (existing['isActive'] as bool?) ?? false;
+        final existingTripId = existing['tripId'] as String?;
+
+        // Preserve existing tripId only when caller omitted it (e.g. flag-only update).
+        finalTripId = finalTripId ?? existingTripId;
+
+        final bool isSameActiveTrip =
+            existingActive &&
+            ((tripId == null) ||
+                (existingTripId != null &&
+                    existingTripId.isNotEmpty &&
+                    existingTripId == tripId));
+
+        if (isSameActiveTrip && finalLat == null && finalLng == null) {
+          final existingLat = (existing['cachedLat'] as num?)?.toDouble();
+          final existingLng = (existing['cachedLng'] as num?)?.toDouble();
+          final existingAtMs = existing['cachedLocationAtMs'] as int?;
+          final existingCoordTripId =
+              (existing['cachedLocationTripId'] as String?) ?? existingTripId;
+          final existingValidation = validateCoordinates(
+            existingLat,
+            existingLng,
+          );
+          final bool tripIdsCompatible =
+              finalTripId == null ||
+              finalTripId.isEmpty ||
+              existingCoordTripId == finalTripId;
+
+          if (existingValidation.isValid &&
+              existingAtMs != null &&
+              tripIdsCompatible) {
+            finalLat = existingValidation.latitude;
+            finalLng = existingValidation.longitude;
+            finalCachedLocationAtMs = existingAtMs;
+            finalCachedLocationTripId = existingCoordTripId;
+          }
+        }
+
+        if (isSameActiveTrip) {
+          finalSuppress =
+              finalSuppress ?? (existing['suppressArrivalUntilExit'] as bool?);
+          finalEscalated =
+              finalEscalated ?? (existing['isEscalated'] as bool?);
+          finalExtended = finalExtended ?? (existing['wasExtended'] as bool?);
+        }
       }
     } catch (_) {}
 
@@ -156,10 +214,12 @@ class LocalStorageService {
       'isTimeoutWarning': isTimeoutWarning,
       'suppressArrivalUntilExit': finalSuppress ?? false,
       'safetyCheckDeadlineMs': safetyCheckDeadlineMs,
-      'tripId': tripId,
+      'tripId': finalTripId,
       'startedAtMs': startedAtMs,
       'cachedLat': finalLat,
       'cachedLng': finalLng,
+      'cachedLocationAtMs': finalCachedLocationAtMs,
+      'cachedLocationTripId': finalCachedLocationTripId,
       'isEscalated': finalEscalated ?? false,
       'wasExtended': finalExtended ?? false,
     };
@@ -192,20 +252,155 @@ class LocalStorageService {
     }
   }
 
-  Future<void> updateCachedLocation(double lat, double lng) async {
+  /// Updates cached coordinates for the currently active trip only if valid.
+  ///
+  /// When [tripId] is supplied, the write is rejected if it does not match the
+  /// stored active trip ID, preventing late GPS callbacks from poisoning a new
+  /// trip or idle state. Always stores [cachedLocationAtMs] for freshness checks.
+  Future<bool> updateCachedLocation(
+    double lat,
+    double lng, {
+    String? tripId,
+    int? capturedAtMs,
+  }) async {
+    final validation = validateCoordinates(lat, lng);
+    if (!validation.isValid) {
+      return false;
+    }
+
     final prefs = await SharedPreferences.getInstance();
+    await prefs.reload();
     final raw = prefs.getString(_activeTripKey);
-    if (raw != null) {
-      try {
-        final existing = jsonDecode(raw) as Map<String, dynamic>;
-        existing['cachedLat'] = lat;
-        existing['cachedLng'] = lng;
-        await prefs.setString(_activeTripKey, jsonEncode(existing));
-      } catch (_) {}
+    if (raw == null) return false;
+
+    try {
+      final existing = jsonDecode(raw) as Map<String, dynamic>;
+      final isActive = (existing['isActive'] as bool?) ?? false;
+      if (!isActive) return false;
+
+      final existingTripId = existing['tripId'] as String?;
+      if (tripId != null && tripId.isNotEmpty && existingTripId != tripId) {
+        return false;
+      }
+
+      existing['cachedLat'] = validation.latitude;
+      existing['cachedLng'] = validation.longitude;
+      existing['cachedLocationAtMs'] =
+          capturedAtMs ?? DateTime.now().millisecondsSinceEpoch;
+      existing['cachedLocationTripId'] =
+          (tripId != null && tripId.isNotEmpty) ? tripId : existingTripId;
+      await prefs.setString(_activeTripKey, jsonEncode(existing));
+      return true;
+    } catch (_) {
+      return false;
     }
   }
 
   static const _pendingActionKey = 'pending_notification_action';
+  static const _pendingBgSosKey = 'pending_bg_sos_json';
+  static const _cancelledBgSosIdKey = 'cancelled_bg_sos_id';
+
+  /// Persists a pending background-owned notification SOS countdown record.
+  ///
+  /// Written exclusively by the Background Service isolate.
+  /// Returns `true` only when the underlying SharedPreferences write commits.
+  Future<bool> savePendingBgSos({
+    required String countdownId,
+    required int expiresAtMs,
+    required int createdAtMs,
+    required String tripId,
+    required String destination,
+    required int totalDurationSeconds,
+    int? startedAtMs,
+    int? expectedArrivalAtMs,
+  }) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final payload = <String, dynamic>{
+        'countdownId': countdownId,
+        'expiresAtMs': expiresAtMs,
+        'createdAtMs': createdAtMs,
+        'tripId': tripId,
+        'destination': destination,
+        'totalDurationSeconds': totalDurationSeconds,
+        'startedAtMs': startedAtMs,
+        'expectedArrivalAtMs': expectedArrivalAtMs,
+      };
+      return await prefs.setString(_pendingBgSosKey, jsonEncode(payload));
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Reads the persisted pending background SOS countdown record after reloading
+  /// SharedPreferences for fresh cross-isolate visibility.
+  Future<Map<String, dynamic>?> readPendingBgSos() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.reload();
+      final raw = prefs.getString(_pendingBgSosKey);
+      if (raw == null || raw.isEmpty) return null;
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) {
+        return decoded;
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Clears the persisted pending background SOS record.
+  ///
+  /// When [expectedCountdownId] is provided, clears only if the stored record's
+  /// `countdownId` matches [expectedCountdownId]. Returns `true` when cleared
+  /// (or already absent), and `false` on mismatch or storage failure.
+  Future<bool> clearPendingBgSos({String? expectedCountdownId}) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (expectedCountdownId != null) {
+        await prefs.reload();
+        final raw = prefs.getString(_pendingBgSosKey);
+        if (raw == null || raw.isEmpty) return true;
+        final decoded = jsonDecode(raw);
+        if (decoded is Map<String, dynamic> &&
+            decoded['countdownId'] != expectedCountdownId) {
+          return false;
+        }
+      }
+      return await prefs.remove(_pendingBgSosKey);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Persists the exact cancelled SOS countdown ID.
+  ///
+  /// Written exclusively by the UI isolate (disjoint key from `pending_bg_sos_json`).
+  /// Returns `true` only when the underlying SharedPreferences write commits.
+  Future<bool> saveCancelledBgSosId(String countdownId) async {
+    if (countdownId.isEmpty) return false;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return await prefs.setString(_cancelledBgSosIdKey, countdownId);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Reads the latest cancelled SOS countdown ID after calling `reload()` for
+  /// fresh cross-isolate visibility.
+  Future<String?> readCancelledBgSosId() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.reload();
+      final id = prefs.getString(_cancelledBgSosIdKey);
+      if (id == null || id.isEmpty) return null;
+      return id;
+    } catch (_) {
+      return null;
+    }
+  }
 
   Future<void> savePendingAction(String actionId) async {
     try {

@@ -4,13 +4,13 @@ import 'package:firebase_core/firebase_core.dart' show Firebase;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_background_service/flutter_background_service.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
-import 'package:geolocator/geolocator.dart';
 import 'package:vibration/vibration.dart';
 
 import '../firebase_options.dart';
 import 'firebase_service.dart';
 import 'geofence_service.dart';
 import 'local_storage_service.dart';
+import 'location_service.dart';
 import 'notification_service.dart';
 import 'sms_alert_service.dart';
 
@@ -66,6 +66,514 @@ Timer? _bgSafetyCheckTimer;
 Timer? _bgDeadlineTimer;
 Timer? _bgVibrationPhaseTimer;
 bool _isBgEscalating = false;
+
+/// Lifecycle state of the background-owned notification Need Help countdown.
+enum BgSosCountdownState { idle, countingDown, dispatching }
+
+/// Outcome returned by background manual SOS dispatch.
+class BgEmergencyDispatchResult {
+  const BgEmergencyDispatchResult({
+    required this.success,
+    required this.sentList,
+    this.permissionDenied = false,
+    this.error,
+  });
+
+  final bool success;
+  final List<String> sentList;
+  final bool permissionDenied;
+  final String? error;
+}
+
+/// Single-owner state machine managing the 5-second notification-triggered
+/// Need Help countdown, explicit cancellation, commit-point enforcement, and
+/// bounded-grace recovery inside the Background Service isolate.
+class BackgroundSosCountdownController {
+  BackgroundSosCountdownController({
+    LocalStorageService? storage,
+    DateTime Function()? nowProvider,
+    String Function()? idGenerator,
+    required void Function(String event, Map<String, dynamic> payload) emitEvent,
+    required Future<void> Function() onBeforeCountdownStart,
+    required Future<void> Function() onRestoreSafetyCheck,
+    required Future<BgEmergencyDispatchResult> Function(
+      Map<String, dynamic> snapshot,
+      String countdownId,
+    )
+    executeManualSosDispatch,
+    Future<void> Function()? onAfterDispatchComplete,
+    Duration countdownDuration = const Duration(seconds: 5),
+    Duration recoveryGraceWindow = const Duration(seconds: 15),
+  }) : _storage = storage ?? const LocalStorageService(),
+       _now = nowProvider ?? DateTime.now,
+       _idGenerator = idGenerator ?? FirebaseService.generateEmergencyEventId,
+       _emitEvent = emitEvent,
+       _onBeforeCountdownStart = onBeforeCountdownStart,
+       _onRestoreSafetyCheck = onRestoreSafetyCheck,
+       _executeManualSosDispatch = executeManualSosDispatch,
+       _onAfterDispatchComplete = onAfterDispatchComplete,
+       _countdownDuration = countdownDuration,
+       _recoveryGraceWindow = recoveryGraceWindow;
+
+  final LocalStorageService _storage;
+  final DateTime Function() _now;
+  final String Function() _idGenerator;
+  final void Function(String event, Map<String, dynamic> payload) _emitEvent;
+  final Future<void> Function() _onBeforeCountdownStart;
+  final Future<void> Function() _onRestoreSafetyCheck;
+  final Future<BgEmergencyDispatchResult> Function(
+    Map<String, dynamic> snapshot,
+    String countdownId,
+  )
+  _executeManualSosDispatch;
+  final Future<void> Function()? _onAfterDispatchComplete;
+  final Duration _countdownDuration;
+  final Duration _recoveryGraceWindow;
+
+  Timer? _bgSosCountdownTimer;
+  String? _activeSosCountdownId;
+  int? _activeSosExpiresAtMs;
+  Map<String, dynamic>? _activeTripSnapshot;
+  bool _isRecoveringBgSos = false;
+  bool _isDispatchingSos = false;
+  bool _dispatchCommitted = false;
+  String? _inFlightCancelId;
+
+  BgSosCountdownState get state {
+    if (_isDispatchingSos) return BgSosCountdownState.dispatching;
+    if (_bgSosCountdownTimer != null && _activeSosCountdownId != null) {
+      return BgSosCountdownState.countingDown;
+    }
+    return BgSosCountdownState.idle;
+  }
+
+  String? get activeCountdownId => _activeSosCountdownId;
+  int? get activeExpiresAtMs => _activeSosExpiresAtMs;
+  bool get isRecovering => _isRecoveringBgSos;
+  bool get isDispatching => _isDispatchingSos;
+  bool get isDispatchCommitted => _dispatchCommitted;
+  bool get isBusy =>
+      _isRecoveringBgSos ||
+      _isDispatchingSos ||
+      _bgSosCountdownTimer != null ||
+      _activeSosCountdownId != null;
+
+  /// Handles a genuine `kNotifActionSos` tap (`IDLE -> COUNTING_DOWN`).
+  ///
+  /// Rejects duplicate deliveries while recovering, counting down, or dispatching.
+  /// Persists `pending_bg_sos_json` BEFORE starting the 5-second timer; if
+  /// persistence fails, does NOT start the countdown and reports failure.
+  Future<bool> startCountdownFromAction(Map<String, dynamic>? activeTrip) async {
+    if (isBusy || _isBgEscalating) {
+      debugPrint(
+        '[LisKo-BG-SOS] Ignoring duplicate kNotifActionSos while busy (state=$state, recovering=$_isRecoveringBgSos).',
+      );
+      return false;
+    }
+
+    final countdownId = _idGenerator();
+    final nowMs = _now().millisecondsSinceEpoch;
+    final expiresAtMs = nowMs + _countdownDuration.inMilliseconds;
+
+    final dest = activeTrip?['destination'] as String? ?? 'Need Help';
+    final tId = activeTrip?['tripId'] as String? ?? '';
+    final totalSecs = activeTrip?['totalDurationSeconds'] as int? ?? 0;
+    final startedMs = activeTrip?['startedAtMs'] as int?;
+    final expMs = activeTrip?['expectedArrivalAtMs'] as int?;
+
+    final snapshot = <String, dynamic>{
+      'countdownId': countdownId,
+      'expiresAtMs': expiresAtMs,
+      'createdAtMs': nowMs,
+      'tripId': tId,
+      'destination': dest,
+      'totalDurationSeconds': totalSecs,
+      'startedAtMs': startedMs,
+      'expectedArrivalAtMs': expMs,
+    };
+
+    // Synchronously reserve active ID before awaiting persistence so concurrent
+    // duplicate notification deliveries cannot overlap.
+    _activeSosCountdownId = countdownId;
+    _activeSosExpiresAtMs = expiresAtMs;
+    _activeTripSnapshot = snapshot;
+
+    final saved = await _storage.savePendingBgSos(
+      countdownId: countdownId,
+      expiresAtMs: expiresAtMs,
+      createdAtMs: nowMs,
+      tripId: tId,
+      destination: dest,
+      totalDurationSeconds: totalSecs,
+      startedAtMs: startedMs,
+      expectedArrivalAtMs: expMs,
+    );
+
+    if (!saved) {
+      debugPrint(
+        '[LisKo-BG-SOS] Failed to persist pending_bg_sos_json for $countdownId. Aborting countdown.',
+      );
+      _activeSosCountdownId = null;
+      _activeSosExpiresAtMs = null;
+      _activeTripSnapshot = null;
+      _emitEvent('sosDispatched', {
+        'countdownId': countdownId,
+        'success': false,
+        'sentList': <String>[],
+        'permissionDenied': false,
+        'error': 'Unable to persist emergency countdown state.',
+      });
+      return false;
+    }
+
+    // Check if an immediate cancel arrived while awaiting persistence.
+    if (_inFlightCancelId == countdownId) {
+      _inFlightCancelId = null;
+      await _storage.clearPendingBgSos(expectedCountdownId: countdownId);
+      _activeSosCountdownId = null;
+      _activeSosExpiresAtMs = null;
+      _activeTripSnapshot = null;
+      _emitEvent('sosCancelled', {'countdownId': countdownId});
+      return false;
+    }
+
+    await _onBeforeCountdownStart();
+
+    _bgSosCountdownTimer?.cancel();
+    _bgSosCountdownTimer = Timer(_countdownDuration, () {
+      _onCountdownExpired(countdownId);
+    });
+
+    _emitEvent('sosCountdownStarted', {
+      'countdownId': countdownId,
+      'expiresAtMs': expiresAtMs,
+      'seconds': _countdownDuration.inSeconds,
+    });
+    return true;
+  }
+
+  /// Handles `cancelPendingSos` from the UI.
+  ///
+  /// Only cancels the matching active countdown. Stale, mismatched, or repeated
+  /// cancellations are harmless no-ops. Once dispatch has passed the commit point,
+  /// cancellation is explicitly rejected via `sosCancelRejected`.
+  Future<void> handleCancelRequest(String? countdownId) async {
+    if (countdownId == null || countdownId.isEmpty) return;
+
+    if (_activeSosCountdownId == null || countdownId != _activeSosCountdownId) {
+      debugPrint(
+        '[LisKo-BG-SOS] Ignoring stale/mismatched cancelPendingSos($countdownId); active=$_activeSosCountdownId.',
+      );
+      return;
+    }
+
+    if (_dispatchCommitted) {
+      debugPrint(
+        '[LisKo-BG-SOS] Rejecting cancelPendingSos($countdownId): dispatch already committed.',
+      );
+      _emitEvent('sosCancelRejected', {'countdownId': countdownId});
+      return;
+    }
+
+    if (_isDispatchingSos) {
+      // Pre-commit window (between expiry and final pre-SMS check): record
+      // cancellation so the pre-SMS check aborts cleanly and emits sosCancelled.
+      _inFlightCancelId = countdownId;
+      return;
+    }
+
+    if (_bgSosCountdownTimer == null) {
+      // Persistence in-flight before timer started.
+      _inFlightCancelId = countdownId;
+      return;
+    }
+
+    // Active COUNTING_DOWN with matching countdownId.
+    _bgSosCountdownTimer?.cancel();
+    _bgSosCountdownTimer = null;
+
+    await _storage.clearPendingBgSos(expectedCountdownId: countdownId);
+    _activeSosCountdownId = null;
+    _activeSosExpiresAtMs = null;
+    _activeTripSnapshot = null;
+    _inFlightCancelId = null;
+
+    _emitEvent('sosCancelled', {'countdownId': countdownId});
+    await _onRestoreSafetyCheck();
+  }
+
+  /// Aborts any active in-memory countdown and clears persisted pending state
+  /// when the service is explicitly stopped (e.g., user tapped "I'm Safe" or ended trip).
+  Future<void> abortForServiceStop() async {
+    final activeId = _activeSosCountdownId;
+    _bgSosCountdownTimer?.cancel();
+    _bgSosCountdownTimer = null;
+    if (activeId != null && !_dispatchCommitted) {
+      await _storage.clearPendingBgSos(expectedCountdownId: activeId);
+    }
+    if (!_isDispatchingSos) {
+      _activeSosCountdownId = null;
+      _activeSosExpiresAtMs = null;
+      _activeTripSnapshot = null;
+      _inFlightCancelId = null;
+    }
+  }
+
+  /// Bounded-grace recovery executed at the start of `_checkAndResumeActiveTripInBackground()`.
+  ///
+  /// Sets `_isRecoveringBgSos = true` synchronously before the first `await` and
+  /// clears it in `finally`. Returns `true` if recovery took ownership of the
+  /// service lifecycle (resumed countdown or executed grace-window dispatch).
+  Future<bool> recoverPendingSosIfAny({
+    Map<String, dynamic>? activeTripOverride,
+  }) async {
+    _isRecoveringBgSos = true;
+    try {
+      final pending = await _storage.readPendingBgSos();
+      if (pending == null) return false;
+
+      final countdownId = pending['countdownId'] as String? ?? '';
+      final expiresAtMs = pending['expiresAtMs'] as int?;
+      final pendingTripId = pending['tripId'] as String? ?? '';
+
+      if (countdownId.isEmpty || expiresAtMs == null) {
+        await _storage.clearPendingBgSos();
+        return false;
+      }
+
+      // Always reload and check cancellation tombstone before recovering.
+      final cancelledId = await _storage.readCancelledBgSosId();
+      if (cancelledId == countdownId) {
+        await _storage.clearPendingBgSos(expectedCountdownId: countdownId);
+        _emitEvent('sosCancelled', {'countdownId': countdownId});
+        return false;
+      }
+
+      // Never recover a request if its trip has already ended or changed.
+      final activeTrip = activeTripOverride ?? await _storage.readActiveTrip();
+      final tripIsValid =
+          activeTrip != null &&
+          activeTrip['isActive'] == true &&
+          (pendingTripId.isEmpty || activeTrip['tripId'] == pendingTripId);
+      if (!tripIsValid) {
+        await _storage.clearPendingBgSos(expectedCountdownId: countdownId);
+        return false;
+      }
+
+      final nowMs = _now().millisecondsSinceEpoch;
+      final graceDeadlineMs = expiresAtMs + _recoveryGraceWindow.inMilliseconds;
+
+      if (nowMs < expiresAtMs) {
+        // Resume remaining countdown using original expiry timestamp.
+        final remainingMs = expiresAtMs - nowMs;
+        _activeSosCountdownId = countdownId;
+        _activeSosExpiresAtMs = expiresAtMs;
+        _activeTripSnapshot = pending;
+
+        await _onBeforeCountdownStart();
+
+        _bgSosCountdownTimer?.cancel();
+        _bgSosCountdownTimer = Timer(Duration(milliseconds: remainingMs), () {
+          _onCountdownExpired(countdownId);
+        });
+
+        _emitEvent('sosCountdownStarted', {
+          'countdownId': countdownId,
+          'expiresAtMs': expiresAtMs,
+          'seconds': (remainingMs / 1000).ceil(),
+        });
+        return true;
+      }
+
+      if (nowMs <= graceDeadlineMs) {
+        // Within 15-second bounded grace window: run the exact commit-point
+        // dispatch sequence (reload cancel check -> delete pending -> final
+        // cancel check -> commit -> single dispatch).
+        _activeSosCountdownId = countdownId;
+        _activeSosExpiresAtMs = expiresAtMs;
+        _activeTripSnapshot = pending;
+        await _onCountdownExpired(countdownId);
+        return true;
+      }
+
+      // Expired beyond bounded grace window: discard stale request without dispatch.
+      debugPrint(
+        '[LisKo-BG-SOS] Discarding stale pending_bg_sos_json ($countdownId) expired beyond grace window.',
+      );
+      await _storage.clearPendingBgSos(expectedCountdownId: countdownId);
+      return false;
+    } finally {
+      _isRecoveringBgSos = false;
+    }
+  }
+
+  /// Countdown expiration and commit-point dispatch sequence.
+  Future<void> _onCountdownExpired(String countdownId) async {
+    if (_activeSosCountdownId != countdownId || _isDispatchingSos) return;
+
+    // 1. Enter DISPATCHING synchronously in the Background Service isolate.
+    _bgSosCountdownTimer?.cancel();
+    _bgSosCountdownTimer = null;
+    _isDispatchingSos = true;
+    _isBgEscalating = true;
+
+    final snapshot = _activeTripSnapshot ?? <String, dynamic>{};
+    bool shouldRunPostDispatchCleanup = false;
+
+    try {
+      // 2-3. Reload SharedPreferences and check exact cancellation ID.
+      final cancelledId = await _storage.readCancelledBgSosId();
+      if (cancelledId == countdownId || _inFlightCancelId == countdownId) {
+        await _storage.clearPendingBgSos(expectedCountdownId: countdownId);
+        _emitEvent('sosCancelled', {'countdownId': countdownId});
+        await _onRestoreSafetyCheck();
+        return;
+      }
+
+      // 5. Delete the matching pending record and await success BEFORE SMS.
+      final deleted = await _storage.clearPendingBgSos(
+        expectedCountdownId: countdownId,
+      );
+      if (!deleted) {
+        debugPrint(
+          '[LisKo-BG-SOS] Failed to delete pending_bg_sos_json for $countdownId before SMS. Aborting to prevent duplicate dispatch.',
+        );
+        _emitEvent('sosDispatched', {
+          'countdownId': countdownId,
+          'success': false,
+          'sentList': <String>[],
+          'permissionDenied': false,
+          'error': 'Unable to clear pending emergency state before dispatch.',
+        });
+        return;
+      }
+
+      // 6. Final cancellation reload/check immediately before invoking SMS.
+      final finalCancelledId = await _storage.readCancelledBgSosId();
+      if (finalCancelledId == countdownId || _inFlightCancelId == countdownId) {
+        _emitEvent('sosCancelled', {'countdownId': countdownId});
+        await _onRestoreSafetyCheck();
+        return;
+      }
+
+      // 7. POINT OF NO RETURN (COMMIT POINT): synchronously commit dispatch.
+      _dispatchCommitted = true;
+
+      // 9. Invoke manual emergency SMS dispatch exactly once.
+      BgEmergencyDispatchResult result;
+      try {
+        result = await _executeManualSosDispatch(snapshot, countdownId);
+      } catch (e) {
+        result = BgEmergencyDispatchResult(
+          success: false,
+          sentList: const [],
+          permissionDenied: e.toString().contains('SMS_PERMISSION_DENIED'),
+          error: e.toString(),
+        );
+      }
+
+      _emitEvent('sosDispatched', {
+        'countdownId': countdownId,
+        'success': result.success,
+        'sentList': result.sentList,
+        'permissionDenied': result.permissionDenied,
+        'error': result.error,
+      });
+      shouldRunPostDispatchCleanup = true;
+    } finally {
+      _dispatchCommitted = false;
+      _isDispatchingSos = false;
+      _isBgEscalating = false;
+      _activeSosCountdownId = null;
+      _activeSosExpiresAtMs = null;
+      _activeTripSnapshot = null;
+      _inFlightCancelId = null;
+    }
+
+    if (shouldRunPostDispatchCleanup && _onAfterDispatchComplete != null) {
+      await _onAfterDispatchComplete();
+    }
+  }
+}
+
+BackgroundSosCountdownController? _bgSosController;
+
+BackgroundSosCountdownController _ensureBgSosController(ServiceInstance service) {
+  return _bgSosController ??= BackgroundSosCountdownController(
+    emitEvent: (event, payload) => service.invoke(event, payload),
+    onBeforeCountdownStart: () async {
+      _bgSafetyCheckTimer?.cancel();
+      _cancelBackgroundSafetyVibration('kNotifActionSos');
+      await NotificationService().cancelArrivalAlarm();
+    },
+    onRestoreSafetyCheck: () async {
+      await _restoreSafetyCheckIfStillRequired(service);
+    },
+    executeManualSosDispatch: (snapshot, countdownId) async {
+      return _executeBackgroundEmergencyEscalation(
+        service: service,
+        destination: snapshot['destination'] as String? ?? 'Need Help',
+        tripId: snapshot['tripId'] as String? ?? '',
+        totalDurationSeconds: snapshot['totalDurationSeconds'] as int? ?? 0,
+        startedAtMs: snapshot['startedAtMs'] as int?,
+        expectedArrivalAtMs: snapshot['expectedArrivalAtMs'] as int?,
+        isManualSos: true,
+        alreadyClaimedEscalationLock: true,
+        stopServiceOnComplete: false,
+      );
+    },
+    onAfterDispatchComplete: () async {
+      service.stopSelf();
+    },
+  );
+}
+
+/// Restores the 90-second safety-check timer/alarm if the active trip is still
+/// in a safety-check window and has not yet expired, without altering its
+/// persisted `safetyCheckDeadlineMs`.
+Future<void> _restoreSafetyCheckIfStillRequired(ServiceInstance service) async {
+  final activeTrip = await const LocalStorageService().readActiveTrip();
+  if (activeTrip == null || activeTrip['isActive'] != true) return;
+
+  final int? safetyMs = activeTrip['safetyCheckDeadlineMs'] as int?;
+  if (safetyMs == null) return;
+
+  final nowMs = DateTime.now().millisecondsSinceEpoch;
+  final dest = activeTrip['destination'] as String? ?? 'Campus';
+  final tId = activeTrip['tripId'] as String? ?? '';
+  final totalSecs = activeTrip['totalDurationSeconds'] as int? ?? 45 * 60;
+  final startedMs = activeTrip['startedAtMs'] as int?;
+  final expMs = activeTrip['expectedArrivalAtMs'] as int?;
+
+  if (nowMs >= safetyMs) {
+    await _executeBackgroundEmergencyEscalation(
+      service: service,
+      destination: dest,
+      tripId: tId,
+      totalDurationSeconds: totalSecs,
+      startedAtMs: startedMs,
+      expectedArrivalAtMs: expMs,
+      isManualSos: false,
+    );
+    return;
+  }
+
+  final remainingWindowSecs = ((safetyMs - nowMs) / 1000).ceil();
+  await NotificationService().showTimeoutAlarm(dest);
+  _scheduleNextVibrationPhase(safetyMs);
+  _bgSafetyCheckTimer?.cancel();
+  _bgSafetyCheckTimer = Timer(Duration(seconds: remainingWindowSecs), () async {
+    await _executeBackgroundEmergencyEscalation(
+      service: service,
+      destination: dest,
+      tripId: tId,
+      totalDurationSeconds: totalSecs,
+      startedAtMs: startedMs,
+      expectedArrivalAtMs: expMs,
+      isManualSos: false,
+    );
+  });
+}
 
 /// Cancels active background safety vibration and phase timers.
 void _cancelBackgroundSafetyVibration(String reason) {
@@ -194,10 +702,13 @@ void onStart(ServiceInstance service) async {
     );
   }
 
+  final sosController = _ensureBgSosController(service);
+
   service.on('stopService').listen((event) async {
     debugPrint(
       '[LisKo-BG-Diag] BackgroundService received stopService event, stopping monitoring and calling stopSelf()',
     );
+    await sosController.abortForServiceStop();
     _bgPeriodicTimer?.cancel();
     _bgSafetyCheckTimer?.cancel();
     _bgDeadlineTimer?.cancel();
@@ -221,6 +732,14 @@ void onStart(ServiceInstance service) async {
     );
     final actionId = event?['actionId'] as String? ?? '';
     await _handleBackgroundNotificationAction(service, actionId);
+  });
+
+  service.on('cancelPendingSos').listen((event) async {
+    final countdownId = event?['countdownId'] as String?;
+    debugPrint(
+      '[LisKo-BG-Diag] BackgroundService received cancelPendingSos event: countdownId=$countdownId',
+    );
+    await sosController.handleCancelRequest(countdownId);
   });
 
   service.on('updateNotification').listen((event) {
@@ -282,6 +801,7 @@ Future<void> _handleBackgroundNotificationAction(
     debugPrint(
       '[LisKo-BG-Diag] BackgroundService handling kNotifActionSafe ("I\'m Safe")',
     );
+    await _ensureBgSosController(service).abortForServiceStop();
     _bgPeriodicTimer?.cancel();
     _bgSafetyCheckTimer?.cancel();
     _bgDeadlineTimer?.cancel();
@@ -372,26 +892,10 @@ Future<void> _handleBackgroundNotificationAction(
     await _checkAndResumeActiveTripInBackground(service);
   } else if (actionId == kNotifActionSos) {
     debugPrint(
-      '[LisKo-BG-Diag] BackgroundService handling kNotifActionSos ("Need Help")',
+      '[LisKo-BG-Diag] BackgroundService handling kNotifActionSos ("Need Help") via 5s countdown',
     );
-    _bgSafetyCheckTimer?.cancel();
-    _cancelBackgroundSafetyVibration('kNotifActionSos');
     final activeTrip = await const LocalStorageService().readActiveTrip();
-    final dest = activeTrip?['destination'] as String? ?? 'Need Help';
-    final tId = activeTrip?['tripId'] as String? ?? '';
-    final totalSecs = activeTrip?['totalDurationSeconds'] as int? ?? 0;
-    final startedMs = activeTrip?['startedAtMs'] as int?;
-    final expMs = activeTrip?['expectedArrivalAtMs'] as int?;
-
-    await _executeBackgroundEmergencyEscalation(
-      service: service,
-      destination: dest,
-      tripId: tId,
-      totalDurationSeconds: totalSecs,
-      startedAtMs: startedMs,
-      expectedArrivalAtMs: expMs,
-      isManualSos: true,
-    );
+    await _ensureBgSosController(service).startCountdownFromAction(activeTrip);
   }
 }
 
@@ -401,6 +905,16 @@ Future<void> _checkAndResumeActiveTripInBackground(
   debugPrint(
     '[LisKo-BG-Diag] BackgroundService _checkAndResumeActiveTripInBackground() executing',
   );
+
+  final sosController = _ensureBgSosController(service);
+
+  // Bounded-grace recovery for any interrupted background SOS countdown.
+  // recoverPendingSosIfAny() sets _isRecoveringBgSos = true synchronously
+  // before the very first await and clears it in finally.
+  final recoveredSos = await sosController.recoverPendingSosIfAny();
+  if (recoveredSos) {
+    return;
+  }
 
   // Process any pending persisted action first
   final pendingAction = await const LocalStorageService()
@@ -726,7 +1240,7 @@ Future<void> _handleBackgroundTimeoutDetected({
   });
 }
 
-Future<void> _executeBackgroundEmergencyEscalation({
+Future<BgEmergencyDispatchResult> _executeBackgroundEmergencyEscalation({
   required ServiceInstance service,
   required String destination,
   required String tripId,
@@ -734,11 +1248,25 @@ Future<void> _executeBackgroundEmergencyEscalation({
   int? startedAtMs,
   int? expectedArrivalAtMs,
   required bool isManualSos,
+  bool alreadyClaimedEscalationLock = false,
+  bool stopServiceOnComplete = true,
 }) async {
   // Synchronous re-entrant guard acquired BEFORE any await
-  if (_isBgEscalating) return;
-  _isBgEscalating = true;
+  if (!alreadyClaimedEscalationLock) {
+    if (_isBgEscalating) {
+      return const BgEmergencyDispatchResult(
+        success: false,
+        sentList: [],
+        error: 'Escalation already in progress.',
+      );
+    }
+    _isBgEscalating = true;
+  }
   _cancelBackgroundSafetyVibration('escalation');
+
+  List<String> sentList = [];
+  bool permissionDenied = false;
+  String? dispatchError;
 
   try {
     // Non-destructive peek at pending notification action
@@ -750,13 +1278,21 @@ Future<void> _executeBackgroundEmergencyEscalation({
       debugPrint(
         '[LisKo-BG-Diag] Escalation aborted: Pending "I\'m Safe" action detected.',
       );
-      return;
+      return const BgEmergencyDispatchResult(
+        success: false,
+        sentList: [],
+        error: 'Aborted: pending safe action.',
+      );
     }
     if (!isManualSos && pendingAction == kNotifActionExtend) {
       debugPrint(
         '[LisKo-BG-Diag] Escalation aborted: Pending "+15 MIN" action detected.',
       );
-      return;
+      return const BgEmergencyDispatchResult(
+        success: false,
+        sentList: [],
+        error: 'Aborted: pending extend action.',
+      );
     }
 
     final bool effectiveIsManualSos =
@@ -773,7 +1309,11 @@ Future<void> _executeBackgroundEmergencyEscalation({
       debugPrint(
         '[LisKo-BG-Diag] Pre-SMS verification failed: trip is no longer active. Aborting escalation.',
       );
-      return;
+      return const BgEmergencyDispatchResult(
+        success: false,
+        sentList: [],
+        error: 'Trip is no longer active.',
+      );
     }
     if (!effectiveIsManualSos &&
         freshTrip['isArrived'] != true &&
@@ -781,7 +1321,11 @@ Future<void> _executeBackgroundEmergencyEscalation({
       debugPrint(
         '[LisKo-BG-Diag] Pre-SMS verification failed: safety check is no longer active. Aborting escalation.',
       );
-      return;
+      return const BgEmergencyDispatchResult(
+        success: false,
+        sentList: [],
+        error: 'Safety check is no longer active.',
+      );
     }
 
     if (!effectiveIsManualSos) {
@@ -791,68 +1335,172 @@ Future<void> _executeBackgroundEmergencyEscalation({
         debugPrint(
           '[LisKo-BG-Diag] BackgroundService: Escalation already claimed by another handler. Skipping duplicate dispatch.',
         );
-        return;
+        return const BgEmergencyDispatchResult(
+          success: false,
+          sentList: [],
+          error: 'Escalation already claimed.',
+        );
       }
     }
 
     debugPrint(
-      '[LisKo-BG-Diag] BackgroundService executing emergency SMS escalation.',
+      '[LisKo-BG-Diag] BackgroundService executing emergency SMS escalation (manual=$effectiveIsManualSos).',
     );
 
-    double? lat;
-    double? lng;
-    double? acc;
-    String? locationError;
+    final locResult = await LocationService().acquireEmergencyLocation(
+      tripId: tripId,
+      allowPositionStream: false,
+    );
 
-    try {
-      final pos = await Geolocator.getCurrentPosition(
-        desiredAccuracy: LocationAccuracy.high,
-        timeLimit: const Duration(seconds: 10),
-      );
-      lat = pos.latitude;
-      lng = pos.longitude;
-      acc = pos.accuracy;
-    } catch (e) {
-      locationError = 'GPS acquisition timeout';
-    }
+    final double? lat = locResult.latitude;
+    final double? lng = locResult.longitude;
+    final double? acc = locResult.accuracy;
+    final String? locationError = locResult.locationError;
+    final bool isLastKnown = locResult.isFallbackLocation;
+    final DateTime? locationCapturedAt = locResult.capturedAt;
 
     final bool freshIsArrived = (freshTrip['isArrived'] as bool?) ?? false;
     final bool wasExt = (freshTrip['wasExtended'] as bool?) ?? false;
 
-    final sentList = await SmsAlertService().dispatchEmergencyAlert(
+    permissionDenied = (locationError == 'Permission Denied');
+
+    // Isolated SMS dispatch block
+    try {
+      if (effectiveIsManualSos) {
+        sentList = await SmsAlertService().sendManualSos(
+          latitude: lat,
+          longitude: lng,
+          accuracy: acc,
+          locationError: locationError,
+          isLastKnown: isLastKnown,
+          locationCapturedAt: locationCapturedAt,
+        );
+      } else {
+        sentList = await SmsAlertService().dispatchEmergencyAlert(
+          destination: destination,
+          latitude: lat,
+          longitude: lng,
+          accuracy: acc,
+          locationError: locationError,
+          isArrived: freshIsArrived,
+          isLastKnown: isLastKnown,
+          locationCapturedAt: locationCapturedAt,
+        );
+      }
+      await NotificationService().showEmergencySentNotification(
+        sentList,
+        permissionDenied: permissionDenied,
+        isManualSos: effectiveIsManualSos,
+      );
+    } catch (e) {
+      dispatchError = e.toString();
+      if (dispatchError.contains('SMS_PERMISSION_DENIED')) {
+        permissionDenied = true;
+      }
+      try {
+        await NotificationService().showEmergencySentNotification(
+          const [],
+          permissionDenied: permissionDenied,
+          isManualSos: effectiveIsManualSos,
+        );
+      } catch (_) {}
+    }
+
+    final storage = const LocalStorageService();
+    final emergencyEventId = FirebaseService.generateEmergencyEventId();
+
+    await finalizeBackgroundEmergencyPostSms(
+      storage: storage,
+      firebaseService: FirebaseService(),
+      emergencyEventId: emergencyEventId,
+      tripId: tripId,
       destination: destination,
+      totalDurationSeconds: totalDurationSeconds,
+      startedAtMs: startedAtMs,
+      expectedArrivalAtMs: expectedArrivalAtMs,
+      effectiveIsManualSos: effectiveIsManualSos,
+      freshIsArrived: freshIsArrived,
+      wasExtended: wasExt,
       latitude: lat,
       longitude: lng,
-      accuracy: acc,
-      locationError: locationError,
-      isArrived: freshIsArrived,
+      onLocalCleanup: () async {
+        _bgPeriodicTimer?.cancel();
+        _bgSafetyCheckTimer?.cancel();
+        GeofenceService().stopMonitoring();
+        await NotificationService().cancelPersistentTripNotification();
+        await NotificationService().cancelArrivalAlarm();
+      },
     );
 
-    await NotificationService().showEmergencySentNotification(
-      sentList,
-      permissionDenied: false,
+    return BgEmergencyDispatchResult(
+      success: sentList.isNotEmpty,
+      sentList: sentList,
+      permissionDenied: permissionDenied,
+      error: sentList.isEmpty
+          ? (dispatchError ?? 'No trusted contacts received emergency SMS.')
+          : null,
     );
+  } catch (e) {
+    debugPrint('[LisKo-BG-Diag] Background emergency escalation error: $e');
+    return BgEmergencyDispatchResult(
+      success: false,
+      sentList: sentList,
+      permissionDenied: permissionDenied,
+      error: e.toString(),
+    );
+  } finally {
+    if (!alreadyClaimedEscalationLock) {
+      _isBgEscalating = false;
+    }
+    if (stopServiceOnComplete) {
+      service.stopSelf();
+    }
+  }
+}
 
-    // Save trip record locally
-    final storage = const LocalStorageService();
+/// Executes post-SMS emergency finalization in strict offline-safe order:
+/// 1. Local emergency history persistence.
+/// 2. Local active-trip deactivation (`saveActiveTrip(isActive: false)`), which
+///    also prevents `claimAutomaticEscalation()` from firing a second timeout SMS.
+/// 3. Local timer, geofence, and notification cleanup.
+/// 4. Bounded Firestore `saveOrUpdateTrip()` and `logEmergencyEvent()` writes
+///    (queued offline without blocking dispatch result emission or teardown).
+@visibleForTesting
+Future<void> finalizeBackgroundEmergencyPostSms({
+  required LocalStorageService storage,
+  required FirebaseService firebaseService,
+  required String emergencyEventId,
+  required String tripId,
+  required String destination,
+  required int totalDurationSeconds,
+  required int? startedAtMs,
+  required int? expectedArrivalAtMs,
+  required bool effectiveIsManualSos,
+  required bool freshIsArrived,
+  required bool wasExtended,
+  required double? latitude,
+  required double? longitude,
+  required Future<void> Function() onLocalCleanup,
+  Duration firestoreWriteTimeout = const Duration(seconds: 2),
+}) async {
+  final String recordId = tripId.isNotEmpty ? tripId : emergencyEventId;
+
+  // 1. Local emergency history persistence (offline-first, never blocked by Firebase)
+  try {
     final history = await storage.readTripHistory();
-    final eventId = tripId.isNotEmpty
-        ? tripId
-        : DateTime.now().millisecondsSinceEpoch.toString();
-
     final String historyStatus = effectiveIsManualSos
         ? 'Need Help'
         : (freshIsArrived ? 'Arrival Unconfirmed' : 'Timer Expired');
 
     final newTrip = TripRecord(
-      id: eventId,
+      id: recordId,
       destination: destination,
       durationMinutes: totalDurationSeconds ~/ 60,
       status: historyStatus,
       timestamp: DateTime.now(),
-      wasExtended: wasExt,
+      wasExtended: wasExtended,
     );
-    final existingIndex = history.indexWhere((t) => t.id == eventId);
+    final existingIndex = history.indexWhere((t) => t.id == recordId);
     List<TripRecord> updatedHistory;
     if (existingIndex >= 0) {
       updatedHistory = List<TripRecord>.from(history);
@@ -861,9 +1509,29 @@ Future<void> _executeBackgroundEmergencyEscalation({
       updatedHistory = [...history, newTrip];
     }
     await storage.saveTripHistory(updatedHistory);
+  } catch (e) {
+    debugPrint('[LisKo-BG-Diag] Local history save error: $e');
+  }
 
+  // 2. Mark local trip inactive immediately so claimAutomaticEscalation()
+  //    returns false and UI resume sees the completed trip even when offline.
+  try {
+    await storage.saveActiveTrip(isActive: false);
+  } catch (e) {
+    debugPrint('[LisKo-BG-Diag] Local active trip deactivation error: $e');
+  }
+
+  // 3. Local timer, geofence, and notification cleanup (independent of Firebase)
+  try {
+    await onLocalCleanup();
+  } catch (e) {
+    debugPrint('[LisKo-BG-Diag] Cleanup error: $e');
+  }
+
+  // 4. Bounded Firestore writes (remain queued for offline sync when timed out)
+  try {
     if (tripId.isNotEmpty && startedAtMs != null) {
-      FirebaseService().saveOrUpdateTrip(
+      await firebaseService.saveOrUpdateTrip(
         tripId: tripId,
         destination: destination,
         estimatedTravelMinutes: totalDurationSeconds ~/ 60,
@@ -873,29 +1541,23 @@ Future<void> _executeBackgroundEmergencyEscalation({
             : null,
         completedAt: DateTime.now(),
         status: effectiveIsManualSos ? 'help_requested' : 'expired',
-        wasExtended: wasExt,
+        wasExtended: wasExtended,
+        authTimeout: firestoreWriteTimeout,
+        writeTimeout: firestoreWriteTimeout,
       );
     }
 
-    FirebaseService().logEmergencyEvent(
-      eventId: eventId,
+    await firebaseService.logEmergencyEvent(
+      eventId: emergencyEventId,
       deviceId: 'local_device',
       tripId: tripId,
-      latitude: lat ?? 0.0,
-      longitude: lng ?? 0.0,
+      latitude: latitude,
+      longitude: longitude,
       emergencyType: effectiveIsManualSos ? 'SOS' : 'TIMEOUT_ESCALATION',
+      authTimeout: firestoreWriteTimeout,
+      writeTimeout: firestoreWriteTimeout,
     );
-
-    await storage.saveActiveTrip(isActive: false);
-    _bgPeriodicTimer?.cancel();
-    _bgSafetyCheckTimer?.cancel();
-    GeofenceService().stopMonitoring();
-    await NotificationService().cancelPersistentTripNotification();
-    await NotificationService().cancelArrivalAlarm();
-    service.stopSelf();
   } catch (e) {
-    debugPrint('[LisKo-BG-Diag] Background emergency escalation error: $e');
-  } finally {
-    _isBgEscalating = false;
+    debugPrint('[LisKo-BG-Diag] Firestore emergency log error: $e');
   }
 }

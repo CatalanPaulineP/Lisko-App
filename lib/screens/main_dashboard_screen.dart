@@ -116,16 +116,30 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   int walkthroughStep = 0;
   int walkthroughEndStep = 18;
   OverlayEntry? _walkthroughOverlayEntry;
+  bool _wasStagedByWalkthrough = false;
 
   void _removeWalkthroughOverlay({bool updateState = true}) {
     _walkthroughOverlayEntry?.remove();
     _walkthroughOverlayEntry = null;
+    final bool resetStaging = _wasStagedByWalkthrough;
+    _wasStagedByWalkthrough = false;
+
     if (updateState && mounted) {
       setState(() {
         showWalkthrough = false;
+        if (resetStaging && !tripActive) {
+          tripStaged = false;
+          stagedDestination = '';
+          stagedDuration = Duration.zero;
+        }
       });
     } else {
       showWalkthrough = false;
+      if (resetStaging && !tripActive) {
+        tripStaged = false;
+        stagedDestination = '';
+        stagedDuration = Duration.zero;
+      }
     }
   }
 
@@ -161,6 +175,13 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           if (step == 5 && !tripStaged) {
             setState(() {
               tripStaged = true;
+              if (stagedDestination.isEmpty) {
+                stagedDestination = 'Campus';
+              }
+              if (stagedDuration <= Duration.zero) {
+                stagedDuration = const Duration(minutes: 45);
+              }
+              _wasStagedByWalkthrough = true;
             });
           }
         },
@@ -233,9 +254,180 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         if (!mounted) return;
         _handleTimeoutDetected();
       });
+      FlutterBackgroundService().on('sosCountdownStarted').listen((event) {
+        if (!mounted || event == null) return;
+        _handleBgSosCountdownStarted(event);
+      });
+      FlutterBackgroundService().on('sosCancelled').listen((event) {
+        if (!mounted || event == null) return;
+        _handleBgSosCancelled(event);
+      });
+      FlutterBackgroundService().on('sosCancelRejected').listen((event) {
+        if (!mounted || event == null) return;
+        _handleBgSosCancelRejected(event);
+      });
+      FlutterBackgroundService().on('sosDispatched').listen((event) {
+        if (!mounted || event == null) return;
+        _handleBgSosDispatched(event);
+      });
     }
     _restoreActiveTrip();
     _checkWalkthroughStatus();
+  }
+
+  String? _activeBgSosCountdownId;
+  Completer<EmergencyDispatchUiStatus>? _bgSosDispatchCompleter;
+  Completer<EmergencyCancelUiOutcome>? _bgSosCancelCompleter;
+
+  void _handleBgSosCountdownStarted(Map<String, dynamic> event) {
+    final countdownId = event['countdownId'] as String?;
+    final expiresAtMs = event['expiresAtMs'] as int?;
+    if (countdownId == null || countdownId.isEmpty || expiresAtMs == null) {
+      return;
+    }
+    if (_activeBgSosCountdownId == countdownId) return;
+
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final remainingSeconds = ((expiresAtMs - nowMs) / 1000).ceil().clamp(0, 5);
+
+    _activeBgSosCountdownId = countdownId;
+    _bgSosDispatchCompleter = Completer<EmergencyDispatchUiStatus>();
+    _bgSosCancelCompleter = null;
+
+    _presentBackgroundSosDelegateScreen(
+      countdownId: countdownId,
+      initialSeconds: remainingSeconds,
+      expiresAtMs: expiresAtMs,
+    );
+  }
+
+  void _handleBgSosCancelled(Map<String, dynamic> event) {
+    final countdownId = event['countdownId'] as String?;
+    if (countdownId == null || countdownId != _activeBgSosCountdownId) return;
+
+    if (_bgSosCancelCompleter != null && !_bgSosCancelCompleter!.isCompleted) {
+      _bgSosCancelCompleter!.complete(EmergencyCancelUiOutcome.cancelled);
+    }
+    if (_bgSosDispatchCompleter != null &&
+        !_bgSosDispatchCompleter!.isCompleted) {
+      _bgSosDispatchCompleter!.complete(
+        EmergencyDispatchUiStatus.statusUnavailable,
+      );
+    }
+    _activeBgSosCountdownId = null;
+  }
+
+  void _handleBgSosCancelRejected(Map<String, dynamic> event) {
+    final countdownId = event['countdownId'] as String?;
+    if (countdownId == null || countdownId != _activeBgSosCountdownId) return;
+
+    if (_bgSosCancelCompleter != null && !_bgSosCancelCompleter!.isCompleted) {
+      _bgSosCancelCompleter!.complete(
+        EmergencyCancelUiOutcome.rejectedDispatchStarted,
+      );
+    }
+  }
+
+  void _handleBgSosDispatched(Map<String, dynamic> event) {
+    final countdownId = event['countdownId'] as String?;
+    if (countdownId == null || countdownId != _activeBgSosCountdownId) return;
+
+    final bool success = event['success'] == true;
+    final List<dynamic> rawSent = event['sentList'] as List<dynamic>? ?? const [];
+    final status = (success && rawSent.isNotEmpty)
+        ? EmergencyDispatchUiStatus.sent
+        : EmergencyDispatchUiStatus.failed;
+
+    if (_bgSosCancelCompleter != null && !_bgSosCancelCompleter!.isCompleted) {
+      _bgSosCancelCompleter!.complete(
+        EmergencyCancelUiOutcome.rejectedDispatchStarted,
+      );
+    }
+    if (_bgSosDispatchCompleter != null &&
+        !_bgSosDispatchCompleter!.isCompleted) {
+      _bgSosDispatchCompleter!.complete(status);
+    }
+    _activeBgSosCountdownId = null;
+
+    if (mounted) {
+      _resetTripStateToIdle();
+    }
+  }
+
+  Future<void> _presentBackgroundSosDelegateScreen({
+    required String countdownId,
+    required int initialSeconds,
+    required int expiresAtMs,
+  }) async {
+    if (!mounted || _alertScreenOpen) return;
+    _alertScreenOpen = true;
+    _isPreparingSos = true;
+    Vibration.cancel();
+    NotificationService().cancelArrivalAlarm();
+
+    try {
+      if (Navigator.of(context).canPop()) {
+        Navigator.of(context).popUntil((route) => route.isFirst);
+      }
+
+      final executed = await Navigator.push<bool?>(
+        context,
+        PageRouteBuilder<bool?>(
+          opaque: false,
+          fullscreenDialog: true,
+          pageBuilder: (context, _, __) => EmergencyAlertScreen(
+            isManualSos: true,
+            immediateExecute: initialSeconds == 0,
+            initialCountdownSeconds: initialSeconds,
+            expiresAtMs: expiresAtMs,
+            onExecute: () async {},
+            onCancel: () {},
+            onExecuteWithResult: () async {
+              final completer = _bgSosDispatchCompleter;
+              if (completer == null) {
+                return EmergencyDispatchUiStatus.statusUnavailable;
+              }
+              return completer.future.timeout(
+                const Duration(seconds: 25),
+                onTimeout: () => EmergencyDispatchUiStatus.statusUnavailable,
+              );
+            },
+            onCancelWithResult: () async {
+              final cancelCompleter = Completer<EmergencyCancelUiOutcome>();
+              _bgSosCancelCompleter = cancelCompleter;
+              await const LocalStorageService().saveCancelledBgSosId(
+                countdownId,
+              );
+              if (!_isTestEnvironment) {
+                FlutterBackgroundService().invoke('cancelPendingSos', {
+                  'countdownId': countdownId,
+                });
+              }
+              return cancelCompleter.future.timeout(
+                const Duration(seconds: 2),
+                onTimeout: () => EmergencyCancelUiOutcome.statusUnavailable,
+              );
+            },
+          ),
+        ),
+      );
+
+      if (executed == true && mounted) {
+        try {
+          if (Navigator.of(context).canPop()) {
+            Navigator.of(context).popUntil((route) => route.isFirst);
+          }
+        } catch (_) {}
+      }
+    } finally {
+      if (mounted) {
+        _alertScreenOpen = false;
+        _isPreparingSos = false;
+      }
+      if (_activeBgSosCountdownId == countdownId) {
+        _activeBgSosCountdownId = null;
+      }
+    }
   }
 
   @override
@@ -244,21 +436,71 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     if (state == AppLifecycleState.resumed) {
       FirebaseService().refreshLocalTrips();
       _checkCompletionFeedback();
+      _reconcileStateOnResume();
+    }
+  }
 
-      if ((isTimeoutWarning || isArrived) && safetyCheckDeadline != null) {
-        final now = DateTime.now();
-        if (now.isAfter(safetyCheckDeadline!)) {
-          if (!_isEscalating) {
-            try {
-              if (Navigator.of(context).canPop()) {
-                Navigator.of(context).popUntil((route) => route.isFirst);
-              }
-            } catch (_) {}
-            _escalateEmergencyAlert(isManualSos: false);
-          }
-        } else if (!_safetyScreenOpen && !_alertScreenOpen) {
-          _presentSafetyScreen();
+  /// Reconciles in-memory dashboard trip and pending-SOS state against
+  /// persisted SharedPreferences state whenever the app resumes.
+  @visibleForTesting
+  Future<void> reconcileStateOnResumeForTesting() => _reconcileStateOnResume();
+
+  Future<void> _reconcileStateOnResume() async {
+    const storage = LocalStorageService();
+    final persistedTrip = await storage.readActiveTrip();
+    final persistedPendingSos = await storage.readPendingBgSos();
+    if (!mounted) return;
+
+    final bool persistedIsActive =
+        persistedTrip != null && persistedTrip['isActive'] == true;
+    final String persistedTripId = persistedTrip?['tripId'] as String? ?? '';
+    final String? pendingCountdownId =
+        persistedPendingSos?['countdownId'] as String?;
+
+    // If UI still thinks a trip is active, but persisted state is inactive,
+    // reset safely to idle (e.g., emergency completed in background while offline).
+    if (tripActive && !persistedIsActive) {
+      if (_bgSosDispatchCompleter != null &&
+          !_bgSosDispatchCompleter!.isCompleted &&
+          pendingCountdownId != _activeBgSosCountdownId) {
+        _bgSosDispatchCompleter!.complete(
+          EmergencyDispatchUiStatus.statusUnavailable,
+        );
+      }
+      _activeBgSosCountdownId = null;
+      _resetTripStateToIdle();
+      return;
+    }
+
+    // If both UI and persisted state are active for the same trip, keep it active
+    // and clear any stale in-memory countdown tracking if no matching pending SOS exists.
+    if (persistedIsActive &&
+        tripActive &&
+        persistedTripId.isNotEmpty &&
+        persistedTripId == tripId) {
+      if (_activeBgSosCountdownId != null &&
+          pendingCountdownId != _activeBgSosCountdownId &&
+          (_bgSosDispatchCompleter == null ||
+              _bgSosDispatchCompleter!.isCompleted)) {
+        _activeBgSosCountdownId = null;
+      }
+    }
+
+    if (persistedIsActive &&
+        (isTimeoutWarning || isArrived) &&
+        safetyCheckDeadline != null) {
+      final now = DateTime.now();
+      if (now.isAfter(safetyCheckDeadline!)) {
+        if (!_isEscalating) {
+          try {
+            if (Navigator.of(context).canPop()) {
+              Navigator.of(context).popUntil((route) => route.isFirst);
+            }
+          } catch (_) {}
+          _escalateEmergencyAlert(isManualSos: false);
         }
+      } else if (!_safetyScreenOpen && !_alertScreenOpen) {
+        _presentSafetyScreen();
       }
     }
   }
@@ -541,6 +783,12 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<bool> _startTrip(String selectedDestination, Duration duration) async {
+    if (showWalkthrough || duration <= Duration.zero) {
+      debugPrint(
+        '[LisKo-Guard] Rejected _startTrip execution: showWalkthrough=$showWalkthrough, duration=$duration',
+      );
+      return false;
+    }
     final canStart = await PermissionService().checkTripRequirements(context);
     if (canStart) {
       _executeStartTrip(selectedDestination, duration);
@@ -876,6 +1124,7 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         }
       } else {
         final locResult = await LocationService().acquireEmergencyLocation(
+          tripId: tripId,
           cachedTripPosition: _cachedActiveTripPosition,
         );
 
@@ -883,6 +1132,8 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         lng = locResult.longitude;
         acc = locResult.accuracy;
         locError = locResult.locationError;
+        final bool isLastKnown = locResult.isFallbackLocation;
+        final DateTime? locationCapturedAt = locResult.capturedAt;
 
         List<String> sentList = [];
         bool permissionDenied = (locError == 'Permission Denied');
@@ -895,6 +1146,8 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             accuracy: acc,
             locationError: locError,
             isArrived: isArrived,
+            isLastKnown: isLastKnown,
+            locationCapturedAt: locationCapturedAt,
           );
           debugPrint(
             'SMS successfully dispatched to ${sentList.length} contacts.',
@@ -927,11 +1180,10 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         String eventType = isArrived ? 'Arrival Unconfirmed' : 'Timer Expired';
         String eventDestination = destination;
 
-        final eventId = tripId.isNotEmpty
-            ? tripId
-            : DateTime.now().millisecondsSinceEpoch.toString();
+        final emergencyEventId = FirebaseService.generateEmergencyEventId();
+        final recordId = tripId.isNotEmpty ? tripId : emergencyEventId;
         final newTrip = TripRecord(
-          id: eventId,
+          id: recordId,
           destination: eventDestination,
           durationMinutes: totalDuration.inMinutes,
           status: eventType,
@@ -939,7 +1191,7 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           wasExtended: _wasExtended,
         );
 
-        final existingIndex = history.indexWhere((t) => t.id == eventId);
+        final existingIndex = history.indexWhere((t) => t.id == recordId);
         List<TripRecord> updatedHistory;
         if (existingIndex >= 0) {
           updatedHistory = List<TripRecord>.from(history);
@@ -964,11 +1216,11 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         }
 
         FirebaseService().logEmergencyEvent(
-          eventId: eventId,
+          eventId: emergencyEventId,
           deviceId: 'local_device',
           tripId: tripId,
-          latitude: lat ?? 0.0,
-          longitude: lng ?? 0.0,
+          latitude: lat,
+          longitude: lng,
           emergencyType: 'TIMEOUT_ESCALATION',
         );
 
@@ -1404,9 +1656,12 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     selectedTab = targetTab;
                     walkthroughStep = stepIndex;
                     walkthroughEndStep = endStepIndex;
-                    tripStaged = false;
-                    stagedDestination = '';
-                    stagedDuration = Duration.zero;
+                    if (_wasStagedByWalkthrough) {
+                      _wasStagedByWalkthrough = false;
+                      tripStaged = false;
+                      stagedDestination = '';
+                      stagedDuration = Duration.zero;
+                    }
                   });
                   _showWalkthroughOverlay();
                 },
@@ -1420,6 +1675,9 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               setState(() {
                 selectedTab = index;
               });
+              if (index == 1) {
+                FirebaseService().refreshLocalTrips();
+              }
             },
             backgroundColor: AppColors.card,
             selectedItemColor: AppColors.primary,

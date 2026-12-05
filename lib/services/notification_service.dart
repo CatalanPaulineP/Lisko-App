@@ -35,6 +35,51 @@ const String kNotifActionSafe = 'safe_id';
 const String kNotifActionExtend = 'delay_id';
 const String kNotifActionSos = 'sos_id';
 
+/// Routes a background notification action to its authoritative handler.
+///
+/// For [kNotifActionSos], Background Service is the sole dispatch owner: the
+/// action is routed exclusively to FlutterBackgroundService and is NEVER fanned
+/// out to the UI `lisko_notif_port` (eliminating duplicate SMS dispatch).
+/// Unrelated actions ([kNotifActionSafe], [kNotifActionExtend]) preserve their
+/// existing forwarding behavior.
+@visibleForTesting
+Future<void> routeBackgroundNotificationAction({
+  required String actionId,
+  required Future<bool> Function() isBgServiceRunning,
+  required void Function(String method, Map<String, dynamic> args) invokeBgService,
+  required Future<void> Function(String actionId) savePendingAction,
+  required Future<void> Function() startBgService,
+  required void Function(String actionId) sendToUiPort,
+}) async {
+  if (actionId.isEmpty) return;
+
+  try {
+    final isRunning = await isBgServiceRunning();
+
+    if (isRunning) {
+      debugPrint(
+        '[NotificationService-BG] BackgroundService is running. Invoking notificationAction directly without saving pending action.',
+      );
+      invokeBgService('notificationAction', {'actionId': actionId});
+    } else {
+      debugPrint(
+        '[NotificationService-BG] BackgroundService is NOT running. Saving pending action "$actionId" and starting service.',
+      );
+      await savePendingAction(actionId);
+      await startBgService();
+    }
+  } catch (e) {
+    debugPrint('[NotificationService-BG] FlutterBackgroundService wake error: $e');
+  }
+
+  // Background Service is the sole owner of notification-triggered Need Help.
+  if (actionId == kNotifActionSos) {
+    return;
+  }
+
+  sendToUiPort(actionId);
+}
+
 // ---------------------------------------------------------------------------
 // Background notification response handler (app fully terminated or in background).
 // ---------------------------------------------------------------------------
@@ -49,27 +94,24 @@ void notificationBackgroundResponseHandler(
   WidgetsFlutterBinding.ensureInitialized();
   try { await Firebase.initializeApp(); } catch (_) {}
 
-  try {
-    final bgService = FlutterBackgroundService();
-    final isRunning = await bgService.isRunning();
+  final bgService = FlutterBackgroundService();
+  final storage = const LocalStorageService();
 
-    if (isRunning) {
-      debugPrint('[NotificationService-BG] BackgroundService is running. Invoking notificationAction directly without saving pending action.');
-      bgService.invoke('notificationAction', {'actionId': actionId});
-    } else {
-      debugPrint('[NotificationService-BG] BackgroundService is NOT running. Saving pending action "$actionId" and starting service.');
-      final storage = const LocalStorageService();
-      await storage.savePendingAction(actionId);
+  await routeBackgroundNotificationAction(
+    actionId: actionId,
+    isBgServiceRunning: bgService.isRunning,
+    invokeBgService: (method, args) => bgService.invoke(method, args),
+    savePendingAction: storage.savePendingAction,
+    startBgService: () async {
       await bgService.startService();
-    }
-  } catch (e) {
-    debugPrint('[NotificationService-BG] FlutterBackgroundService wake error: $e');
-  }
-
-  final sendPort = IsolateNameServer.lookupPortByName('lisko_notif_port');
-  if (sendPort != null) {
-    sendPort.send(actionId);
-  }
+    },
+    sendToUiPort: (id) {
+      final sendPort = IsolateNameServer.lookupPortByName('lisko_notif_port');
+      if (sendPort != null) {
+        sendPort.send(id);
+      }
+    },
+  );
 }
 
 class NotificationService {

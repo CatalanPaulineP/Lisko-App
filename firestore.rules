@@ -85,8 +85,37 @@ service cloud.firestore {
     // Helper Validation Functions for `emergency_events`
     // --------------------------------------------------------------------------
 
+    /// Validates optional paired coordinates for emergency events.
+    /// Allows:
+    /// 1. Both 'latitude' and 'longitude' omitted, OR
+    /// 2. Both 'latitude' and 'longitude' explicitly null, OR
+    /// 3. Both valid finite numbers in [-90.0, 90.0] and [-180.0, 180.0] (including 0,0).
+    /// Rejects partial coordinates, invalid types, NaN, Infinity, and out-of-range values.
+    function hasValidOptionalCoordinates(data) {
+      let hasLatKey = 'latitude' in data;
+      let hasLngKey = 'longitude' in data;
+      let bothOmitted = !hasLatKey && !hasLngKey;
+      let bothNull = hasLatKey && hasLngKey
+        && data.latitude == null && data.longitude == null;
+      let bothValidNumbers = hasLatKey && hasLngKey
+        && data.latitude is number && data.longitude is number
+        && data.latitude >= -90.0 && data.latitude <= 90.0
+        && data.longitude >= -180.0 && data.longitude <= 180.0;
+
+      return bothOmitted || bothNull || bothValidNumbers;
+    }
+
     /// Enforces field presence, data types, and schema validity for emergency events.
     function isValidEmergencyEventSchema(data) {
+      let requiredKeys = [
+        'userId',
+        'installationId',
+        'deviceId',
+        'tripId',
+        'emergencyType',
+        'triggeredAt',
+        'status'
+      ];
       let allowedKeys = [
         'userId',
         'installationId',
@@ -99,17 +128,15 @@ service cloud.firestore {
         'status'
       ];
 
-      return data.keys().hasOnly(allowedKeys)
+      return data.keys().hasAll(requiredKeys)
+        && data.keys().hasOnly(allowedKeys)
         && data.userId is string
         && data.userId == request.auth.uid
         && data.installationId is string
         && data.installationId.size() > 0
         && data.deviceId is string
         && data.tripId is string
-        && data.latitude is number
-        && data.latitude >= -90.0 && data.latitude <= 90.0
-        && data.longitude is number
-        && data.longitude >= -180.0 && data.longitude <= 180.0
+        && hasValidOptionalCoordinates(data)
         && data.emergencyType in ['SOS', 'TIMEOUT_ESCALATION']
         && data.triggeredAt is timestamp
         && data.status == 'active';

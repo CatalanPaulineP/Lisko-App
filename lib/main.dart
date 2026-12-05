@@ -240,9 +240,19 @@ class _LaunchGateState extends State<_LaunchGate> {
 
   /// Reads and clears any notification action ID stored while the app was killed,
   /// then routes it to HomeScreenState via [NotificationService.onActionReceived].
+  ///
+  /// Note: [kNotifActionSos] is owned exclusively by Background Service and is
+  /// intentionally left for Background Service rather than dispatched from UI cold start.
   Future<void> _dispatchPendingNotificationAction() async {
     final prefs = await SharedPreferences.getInstance();
+    await prefs.reload();
     final pendingAction = prefs.getString('pending_notification_action');
+    if (pendingAction == kNotifActionSos) {
+      debugPrint(
+        '[LaunchGate] Skipping cold-start dispatch of "$pendingAction" (owned by BackgroundService).',
+      );
+      return;
+    }
     if (pendingAction != null && pendingAction.isNotEmpty) {
       await prefs.remove('pending_notification_action');
       await Future.delayed(const Duration(milliseconds: 600));

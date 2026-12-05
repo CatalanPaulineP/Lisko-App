@@ -7,18 +7,32 @@ import 'package:geocoding/geocoding.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:vibration/vibration.dart';
 
+import 'coordinate_validator.dart';
 import 'local_storage_service.dart';
 
+typedef ReverseGeocodeProvider = Future<String?> Function(double lat, double lng);
+
 class SmsAlertService {
-  SmsAlertService({LocalStorageService? storageService})
-      : _storage = storageService ?? const LocalStorageService();
+  SmsAlertService({
+    LocalStorageService? storageService,
+    ReverseGeocodeProvider? reverseGeocodeOverride,
+    DateTime Function()? nowProvider,
+  }) : _storage = storageService ?? const LocalStorageService(),
+       _reverseGeocodeOverride = reverseGeocodeOverride,
+       _now = nowProvider ?? DateTime.now;
 
   final LocalStorageService _storage;
+  final ReverseGeocodeProvider? _reverseGeocodeOverride;
+  final DateTime Function() _now;
 
   bool get _isTestEnvironment {
-    final binding = WidgetsBinding.instance.runtimeType.toString();
-    return binding.contains('TestWidgetsFlutterBinding') ||
-        binding.contains('AutomatedTestWidgetsFlutterBinding');
+    try {
+      final binding = WidgetsBinding.instance.runtimeType.toString();
+      return binding.contains('TestWidgetsFlutterBinding') ||
+          binding.contains('AutomatedTestWidgetsFlutterBinding');
+    } catch (_) {
+      return false;
+    }
   }
 
   Future<void> triggerHapticAlert() async {
@@ -38,7 +52,7 @@ class SmsAlertService {
   }
 
   String _formatSmsDateTime([DateTime? dt]) {
-    final now = dt ?? DateTime.now();
+    final now = dt ?? _now();
     const months = [
       'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
       'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'
@@ -58,17 +72,73 @@ class SmsAlertService {
     return '$monthStr $dayStr, $yearStr, $hs:$mi:$sec $ampm';
   }
 
+  String _formatUnavailableLocation(String? locationError) {
+    final trimmed = locationError?.trim() ?? '';
+    if (trimmed.isEmpty) {
+      return 'Location unavailable';
+    }
+    final lower = trimmed.toLowerCase();
+    if (lower == 'location unavailable') {
+      return 'Location unavailable';
+    }
+    if (lower.startsWith('location unavailable')) {
+      return trimmed;
+    }
+    if (lower == 'gps disabled') {
+      return 'Location unavailable (GPS disabled)';
+    }
+    if (lower == 'permission denied') {
+      return 'Location unavailable (Location permission denied)';
+    }
+    if (lower == 'location timeout' || lower == 'gps acquisition timeout') {
+      return 'Location unavailable (GPS timeout)';
+    }
+    return 'Location unavailable ($trimmed)';
+  }
+
+  String _formatLastKnownAgeSuffix(DateTime? capturedAt) {
+    if (capturedAt == null) return '';
+    final age = _now().difference(capturedAt);
+    if (age.isNegative) return '';
+    if (age.inMinutes < 1) return ' (<1 min ago)';
+    if (age.inMinutes == 1) return ' (1 min ago)';
+    return ' (${age.inMinutes} mins ago)';
+  }
+
   Future<String> _buildLocationLines({
     double? latitude,
     double? longitude,
     String? locationError,
+    bool isLastKnown = false,
+    DateTime? locationCapturedAt,
   }) async {
-    if (latitude != null && longitude != null) {
-      final latStr = latitude.toStringAsFixed(6);
-      final lngStr = longitude.toStringAsFixed(6);
-      final rawAddr = await _reverseGeocode(latitude, longitude);
+    final validation = validateCoordinates(latitude, longitude);
+    if (validation.isValid) {
+      final validLat = validation.latitude!;
+      final validLng = validation.longitude!;
+      final latStr = validLat.toStringAsFixed(6);
+      final lngStr = validLng.toStringAsFixed(6);
+      final rawAddr = await _reverseGeocode(validLat, validLng);
 
-      final coordsBlock = 'Coordinates: $latStr, $lngStr\n'
+      if (isLastKnown) {
+        final ageSuffix = _formatLastKnownAgeSuffix(locationCapturedAt);
+        final coordsBlock =
+            'Last known coordinates$ageSuffix: $latStr, $lngStr\n'
+            'Search these coordinates in Google Maps.';
+        if (rawAddr != null && rawAddr.trim().isNotEmpty) {
+          var cleanAddr = rawAddr.trim();
+          if (cleanAddr.toLowerCase().startsWith('near ')) {
+            cleanAddr = cleanAddr.substring(5).trim();
+          }
+          return 'Last known location$ageSuffix: $cleanAddr\n'
+              'Last known coordinates: $latStr, $lngStr\n'
+              'Search these coordinates in Google Maps.';
+        }
+        return coordsBlock;
+      }
+
+      final coordsBlock =
+          'Coordinates: $latStr, $lngStr\n'
           'Search these coordinates in Google Maps.';
 
       if (rawAddr != null && rawAddr.trim().isNotEmpty) {
@@ -81,7 +151,7 @@ class SmsAlertService {
         return coordsBlock;
       }
     } else {
-      return 'Loc: ${locationError ?? "Location unavailable"}';
+      return 'Loc: ${_formatUnavailableLocation(locationError)}';
     }
   }
 
@@ -108,6 +178,9 @@ class SmsAlertService {
   }
 
   Future<String?> _reverseGeocode(double lat, double lng) async {
+    if (_reverseGeocodeOverride != null) {
+      return _reverseGeocodeOverride(lat, lng);
+    }
     if (_isTestEnvironment) {
       return 'Pulong Buhangin, Sta. Maria';
     }
@@ -188,22 +261,74 @@ class SmsAlertService {
     return null;
   }
 
+  @visibleForTesting
+  Future<String> buildManualSosMessage({
+    double? latitude,
+    double? longitude,
+    String? locationError,
+    bool isLastKnown = false,
+    DateTime? locationCapturedAt,
+    DateTime? timestamp,
+  }) async {
+    final dateTimeStr = _formatSmsDateTime(timestamp);
+    final locLines = await _buildLocationLines(
+      latitude: latitude,
+      longitude: longitude,
+      locationError: locationError,
+      isLastKnown: isLastKnown,
+      locationCapturedAt: locationCapturedAt,
+    );
+
+    return 'LISKO SOS! Student needs help.\n\n'
+        '$locLines\n'
+        'Date & Time: $dateTimeStr';
+  }
+
+  @visibleForTesting
+  Future<String> buildEmergencyAlertMessage({
+    required String destination,
+    double? latitude,
+    double? longitude,
+    String? locationError,
+    bool isArrived = true,
+    bool isLastKnown = false,
+    DateTime? locationCapturedAt,
+    DateTime? timestamp,
+  }) async {
+    final dateTimeStr = _formatSmsDateTime(timestamp);
+    final destText = destination.isNotEmpty ? destination : 'destination';
+    final locLines = await _buildLocationLines(
+      latitude: latitude,
+      longitude: longitude,
+      locationError: locationError,
+      isLastKnown: isLastKnown,
+      locationCapturedAt: locationCapturedAt,
+    );
+
+    final header = isArrived
+        ? 'LISKO ALERT: Student reached $destText but did not confirm safety.'
+        : 'LISKO ALERT: Timer expired!';
+
+    return '$header\n\n'
+        '$locLines\n'
+        'Date & Time: $dateTimeStr';
+  }
+
   Future<List<String>> sendManualSos({
     double? latitude,
     double? longitude,
     double? accuracy,
     String? locationError,
+    bool isLastKnown = false,
+    DateTime? locationCapturedAt,
   }) async {
-    final dateTimeStr = _formatSmsDateTime();
-    final locLines = await _buildLocationLines(
+    final alertMessage = await buildManualSosMessage(
       latitude: latitude,
       longitude: longitude,
       locationError: locationError,
+      isLastKnown: isLastKnown,
+      locationCapturedAt: locationCapturedAt,
     );
-
-    final alertMessage = 'LISKO SOS! Student needs help.\n\n'
-        '$locLines\n'
-        'Date & Time: $dateTimeStr';
 
     return _internalDispatch(alertMessage);
   }
@@ -216,28 +341,21 @@ class SmsAlertService {
     String? locationError,
     String? customMessage,
     bool isArrived = true,
+    bool isLastKnown = false,
+    DateTime? locationCapturedAt,
   }) async {
-    String alertMessage;
-
-    if (customMessage != null && customMessage.isNotEmpty) {
-      alertMessage = customMessage;
-    } else {
-      final dateTimeStr = _formatSmsDateTime();
-      final destText = destination.isNotEmpty ? destination : 'destination';
-      final locLines = await _buildLocationLines(
-        latitude: latitude,
-        longitude: longitude,
-        locationError: locationError,
-      );
-
-      final header = isArrived
-          ? 'LISKO ALERT: Student reached $destText but did not confirm safety.'
-          : 'LISKO ALERT: Timer expired!';
-
-      alertMessage = '$header\n\n'
-          '$locLines\n'
-          'Date & Time: $dateTimeStr';
-    }
+    final String alertMessage =
+        (customMessage != null && customMessage.isNotEmpty)
+        ? customMessage
+        : await buildEmergencyAlertMessage(
+            destination: destination,
+            latitude: latitude,
+            longitude: longitude,
+            locationError: locationError,
+            isArrived: isArrived,
+            isLastKnown: isLastKnown,
+            locationCapturedAt: locationCapturedAt,
+          );
 
     return _internalDispatch(alertMessage);
   }

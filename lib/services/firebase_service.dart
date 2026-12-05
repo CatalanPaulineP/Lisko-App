@@ -5,7 +5,26 @@ import 'package:flutter/widgets.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 
+import 'coordinate_validator.dart';
 import 'local_storage_service.dart';
+
+/// Outcome of a bounded Firestore write operation.
+///
+/// Explicitly distinguishes server-acknowledged writes from writes that remain
+/// queued/pending offline after the caller's bounded wait expires.
+enum FirestoreWriteStatus {
+  /// Server acknowledged the write before the caller's wait expired.
+  acknowledged,
+
+  /// Underlying write was submitted and remains queued/pending offline (not server-confirmed).
+  pendingOrTimedOut,
+
+  /// Underlying write failed with an error.
+  failed,
+
+  /// Write was skipped (e.g., test stub, unavailable Firestore, or missing UID).
+  skipped,
+}
 
 /// Service for interacting with Firebase Cloud Firestore.
 ///
@@ -13,12 +32,92 @@ import 'local_storage_service.dart';
 class FirebaseService {
   static final FirebaseService _instance = FirebaseService._internal();
   factory FirebaseService() => _instance;
-  FirebaseService._internal();
+  FirebaseService._internal()
+    : _useTestStub = true,
+      _currentUidOverride = null,
+      _signInAnonymouslyOverride = null,
+      _emergencyWriteOverride = null,
+      _tripWriteOverride = null,
+      _onTripWriteOutcome = null,
+      _localCacheExistsOverride = null,
+      _installationIdOverride = null,
+      _cachePollDelays = _defaultCachePollDelays;
+
+  /// Injectable constructor for deterministic unit testing of auth mutex,
+  /// emergency payload construction, bounded trip writes, and cache confirmation.
+  @visibleForTesting
+  FirebaseService.forTesting({
+    String? Function()? currentUidOverride,
+    Future<String?> Function()? signInAnonymouslyOverride,
+    Future<void> Function(String eventId, Map<String, dynamic> payload)?
+    emergencyWriteOverride,
+    Future<void> Function(String tripId, Map<String, dynamic> payload)?
+    tripWriteOverride,
+    void Function(String tripId, FirestoreWriteStatus status, Object? error)?
+    onTripWriteOutcome,
+    Future<bool> Function(String eventId)? localCacheExistsOverride,
+    Future<String> Function()? installationIdOverride,
+    List<Duration>? cachePollDelays,
+  }) : _useTestStub = false,
+       _currentUidOverride = currentUidOverride,
+       _signInAnonymouslyOverride = signInAnonymouslyOverride,
+       _emergencyWriteOverride = emergencyWriteOverride,
+       _tripWriteOverride = tripWriteOverride,
+       _onTripWriteOutcome = onTripWriteOutcome,
+       _localCacheExistsOverride = localCacheExistsOverride,
+       _installationIdOverride = installationIdOverride,
+       _cachePollDelays = cachePollDelays ?? _defaultCachePollDelays;
+
+  static final Random _secureRandom = Random.secure();
+
+  /// Generates a cryptographically secure, collision-resistant emergency event ID
+  /// in the format `evt_<epochMs>_<16hex>`.
+  static String generateEmergencyEventId({DateTime? now}) {
+    final epochMs = (now ?? DateTime.now()).millisecondsSinceEpoch;
+    final hexBuffer = StringBuffer();
+    for (var i = 0; i < 8; i++) {
+      hexBuffer.write(_secureRandom.nextInt(256).toRadixString(16).padLeft(2, '0'));
+    }
+    return 'evt_${epochMs}_${hexBuffer.toString()}';
+  }
+
+  static const List<Duration> _defaultCachePollDelays = [
+    Duration(milliseconds: 50),
+    Duration(milliseconds: 100),
+    Duration(milliseconds: 150),
+    Duration(milliseconds: 250),
+    Duration(milliseconds: 250),
+    Duration(milliseconds: 250),
+    Duration(milliseconds: 250),
+    Duration(milliseconds: 250),
+  ];
+
+  final bool _useTestStub;
+  final String? Function()? _currentUidOverride;
+  final Future<String?> Function()? _signInAnonymouslyOverride;
+  final Future<void> Function(String eventId, Map<String, dynamic> payload)?
+  _emergencyWriteOverride;
+  final Future<void> Function(String tripId, Map<String, dynamic> payload)?
+  _tripWriteOverride;
+  final void Function(
+    String tripId,
+    FirestoreWriteStatus status,
+    Object? error,
+  )?
+  _onTripWriteOutcome;
+  final Future<bool> Function(String eventId)? _localCacheExistsOverride;
+  final Future<String> Function()? _installationIdOverride;
+  final List<Duration> _cachePollDelays;
 
   bool get _isTestEnvironment {
-    final binding = WidgetsBinding.instance.runtimeType.toString();
-    return binding.contains('TestWidgetsFlutterBinding') ||
-        binding.contains('AutomatedTestWidgetsFlutterBinding');
+    if (!_useTestStub) return false;
+    try {
+      final binding = WidgetsBinding.instance.runtimeType.toString();
+      return binding.contains('TestWidgetsFlutterBinding') ||
+          binding.contains('AutomatedTestWidgetsFlutterBinding');
+    } catch (_) {
+      return false;
+    }
   }
 
   FirebaseFirestore? get _firestore {
@@ -42,9 +141,30 @@ class FirebaseService {
   Future<String?>? _authInFlight;
 
   /// Ensures Firebase Anonymous Authentication is initialized and returns the authenticated user ID.
-  /// Uses a shared in-flight Future mutex to prevent simultaneous duplicate signInAnonymously requests.
-  Future<String?> ensureAnonymousAuth() async {
+  ///
+  /// Uses a shared in-flight Future mutex (`_authInFlight`) so concurrent callers
+  /// never launch duplicate `signInAnonymously()` requests.
+  ///
+  /// When [timeout] is provided, only the caller's wait is bounded; `_authInFlight`
+  /// remains active until the underlying native sign-in settles, preventing
+  /// concurrent sign-in races and UID overwrites.
+  Future<String?> ensureAnonymousAuth({Duration? timeout}) {
+    final future = _ensureAnonymousAuthCore();
+    if (timeout == null) {
+      return future;
+    }
+    return future.timeout(timeout, onTimeout: () => null);
+  }
+
+  Future<String?> _ensureAnonymousAuthCore() async {
     if (_isTestEnvironment) return 'test_anonymous_uid';
+
+    final existingUid = _currentUidOverride != null
+        ? _currentUidOverride()
+        : _auth?.currentUser?.uid;
+    if (existingUid != null && existingUid.isNotEmpty) {
+      return existingUid;
+    }
 
     if (_authInFlight != null) {
       return _authInFlight;
@@ -54,16 +174,21 @@ class FirebaseService {
     _authInFlight = completer.future;
 
     try {
-      final auth = _auth;
-      if (auth == null) {
-        completer.complete(null);
-      } else if (auth.currentUser != null) {
-        completer.complete(auth.currentUser!.uid);
-      } else {
-        final credential = await auth.signInAnonymously();
-        final uid = credential.user?.uid;
-        developer.log('FirebaseService: Anonymous auth successful. UID: $uid');
+      if (_signInAnonymouslyOverride != null) {
+        final uid = await _signInAnonymouslyOverride();
         completer.complete(uid);
+      } else {
+        final auth = _auth;
+        if (auth == null) {
+          completer.complete(null);
+        } else if (auth.currentUser != null) {
+          completer.complete(auth.currentUser!.uid);
+        } else {
+          final credential = await auth.signInAnonymously();
+          final uid = credential.user?.uid;
+          developer.log('FirebaseService: Anonymous auth successful. UID: $uid');
+          completer.complete(uid);
+        }
       }
     } catch (e) {
       developer.log('FirebaseService: Anonymous auth error: $e');
@@ -376,8 +501,14 @@ class FirebaseService {
     return _tripsController!.stream;
   }
 
-  /// Creates or updates a trip in Firebase.
-  Future<void> saveOrUpdateTrip({
+  /// Creates or updates a trip in Firebase with bounded auth and caller waits.
+  ///
+  /// When offline, Firestore `.set()` remains queued in local persistence and
+  /// synchronizes when connectivity returns. This method bounds the caller's
+  /// wait to [writeTimeout] (without cancelling the underlying write) and
+  /// attaches `.then()` / `.catchError()` handlers directly to the write Future
+  /// so delayed completion or rejection is always observed cleanly.
+  Future<FirestoreWriteStatus> saveOrUpdateTrip({
     required String tripId,
     required String destination,
     required int estimatedTravelMinutes,
@@ -388,21 +519,26 @@ class FirebaseService {
     double? startLat,
     double? startLng,
     bool? wasExtended,
+    Duration authTimeout = const Duration(seconds: 2),
+    Duration writeTimeout = const Duration(seconds: 2),
   }) async {
-    final firestore = _firestore;
-    if (firestore == null) return;
+    final firestore = _tripWriteOverride == null ? _firestore : null;
+    if (_tripWriteOverride == null && firestore == null) {
+      return FirestoreWriteStatus.skipped;
+    }
 
     try {
-      final uid = await ensureAnonymousAuth();
+      final uid = await ensureAnonymousAuth(timeout: authTimeout);
       if (uid == null || uid.isEmpty) {
         developer.log(
           'FirebaseService: Skipping saveOrUpdateTrip because authenticated UID is null or empty.',
         );
-        return;
+        return FirestoreWriteStatus.skipped;
       }
 
-      final installId = await const LocalStorageService()
-          .getOrCreateInstallationId();
+      final installId = _installationIdOverride != null
+          ? await _installationIdOverride()
+          : await const LocalStorageService().getOrCreateInstallationId();
       final safeMinutes = estimatedTravelMinutes > 0
           ? estimatedTravelMinutes
           : 1;
@@ -421,11 +557,62 @@ class FirebaseService {
         if (wasExtended != null) 'wasExtended': wasExtended,
       };
 
-      await firestore
-          .collection('trips')
-          .doc(tripId)
-          .set(data, SetOptions(merge: true));
-      developer.log('FirebaseService: Saved/Updated trip $tripId ($status).');
+      final completer = Completer<FirestoreWriteStatus>();
+      void completeOnce(FirestoreWriteStatus outcome) {
+        if (!completer.isCompleted) {
+          completer.complete(outcome);
+        }
+      }
+
+      final Future<void> writeFuture = _tripWriteOverride != null
+          ? _tripWriteOverride(tripId, data)
+          : firestore!
+                .collection('trips')
+                .doc(tripId)
+                .set(data, SetOptions(merge: true));
+
+      // Attach handlers directly to the actual Firestore write Future so delayed
+      // server acknowledgment or rejection is observed without unhandled errors.
+      writeFuture
+          .then((_) {
+            developer.log(
+              'FirebaseService: Saved/Updated trip $tripId ($status).',
+            );
+            _onTripWriteOutcome?.call(
+              tripId,
+              FirestoreWriteStatus.acknowledged,
+              null,
+            );
+            completeOnce(FirestoreWriteStatus.acknowledged);
+          })
+          .catchError((Object e, StackTrace st) {
+            debugPrint(
+              '[LisKo-Firebase-Error] Failed to save trip $tripId ($status): $e',
+            );
+            developer.log(
+              'FirebaseService: Failed to save trip. Error: $e',
+              error: e,
+              stackTrace: st,
+            );
+            _onTripWriteOutcome?.call(tripId, FirestoreWriteStatus.failed, e);
+            completeOnce(FirestoreWriteStatus.failed);
+          });
+
+      return await completer.future.timeout(
+        writeTimeout,
+        onTimeout: () {
+          developer.log(
+            'FirebaseService: Trip $tripId ($status) write wait reached ${writeTimeout.inMilliseconds}ms ceiling; write remains queued/pending offline.',
+          );
+          _onTripWriteOutcome?.call(
+            tripId,
+            FirestoreWriteStatus.pendingOrTimedOut,
+            null,
+          );
+          completeOnce(FirestoreWriteStatus.pendingOrTimedOut);
+          return FirestoreWriteStatus.pendingOrTimedOut;
+        },
+      );
     } catch (e, st) {
       debugPrint(
         '[LisKo-Firebase-Error] Failed to save trip $tripId ($status): $e',
@@ -435,23 +622,64 @@ class FirebaseService {
         error: e,
         stackTrace: st,
       );
+      _onTripWriteOutcome?.call(tripId, FirestoreWriteStatus.failed, e);
+      return FirestoreWriteStatus.failed;
     }
   }
 
+  /// Builds a schema-compliant Firestore payload for `/emergency_events/{eventId}`.
+  ///
+  /// Includes both `latitude` and `longitude` when valid (explicitly preserving
+  /// genuine `(0, 0)`), and omits BOTH fields when unavailable or invalid.
+  @visibleForTesting
+  Map<String, dynamic> buildEmergencyEventPayload({
+    required String userId,
+    required String installationId,
+    required String deviceId,
+    required String tripId,
+    double? latitude,
+    double? longitude,
+    required String emergencyType,
+    Timestamp? triggeredAt,
+  }) {
+    final coordValidation = validateCoordinates(latitude, longitude);
+    return <String, dynamic>{
+      'userId': userId,
+      'installationId': installationId,
+      'deviceId': deviceId,
+      'tripId': tripId,
+      if (coordValidation.isValid) 'latitude': coordValidation.latitude,
+      if (coordValidation.isValid) 'longitude': coordValidation.longitude,
+      'emergencyType': emergencyType, // e.g., 'SOS', 'TIMEOUT_ESCALATION'
+      'triggeredAt': triggeredAt ?? Timestamp.fromDate(DateTime.now()),
+      'status': 'active',
+    };
+  }
+
   /// Logs an emergency event to the 'emergency_events' collection.
+  ///
+  /// Coordinates are optional and nullable: valid coordinates (including `(0, 0)`)
+  /// are stored, while unavailable or invalid coordinates are omitted completely
+  /// (never substituted with `(0, 0)`).
+  ///
+  /// Submits the Firestore `.set()` write strictly ONCE (no manual retries) and
+  /// confirms local persistence via bounded `Source.cache` polling or server ack
+  /// up to [writeTimeout] without blocking offline teardown.
   Future<void> logEmergencyEvent({
     required String eventId,
     required String deviceId,
     required String tripId,
-    required double latitude,
-    required double longitude,
+    double? latitude,
+    double? longitude,
     required String emergencyType,
+    Duration authTimeout = const Duration(seconds: 2),
+    Duration writeTimeout = const Duration(seconds: 2),
   }) async {
-    final firestore = _firestore;
-    if (firestore == null) return;
+    final firestore = _emergencyWriteOverride == null ? _firestore : null;
+    if (_emergencyWriteOverride == null && firestore == null) return;
 
     try {
-      final uid = await ensureAnonymousAuth();
+      final uid = await ensureAnonymousAuth(timeout: authTimeout);
       if (uid == null || uid.isEmpty) {
         developer.log(
           'FirebaseService: Skipping logEmergencyEvent because authenticated UID is null or empty.',
@@ -459,22 +687,99 @@ class FirebaseService {
         return;
       }
 
-      final installId = await const LocalStorageService()
-          .getOrCreateInstallationId();
-      await firestore.collection('emergency_events').doc(eventId).set({
-        'userId': uid,
-        'installationId': installId,
-        'deviceId': deviceId,
-        'tripId': tripId,
-        'latitude': latitude,
-        'longitude': longitude,
-        'emergencyType': emergencyType, // e.g., 'SOS', 'TIMEOUT_ESCALATION'
-        'triggeredAt': Timestamp.fromDate(DateTime.now()),
-        'status': 'active',
-      });
+      final installId = _installationIdOverride != null
+          ? await _installationIdOverride()
+          : await const LocalStorageService().getOrCreateInstallationId();
 
-      developer.log(
-        'FirebaseService: Successfully logged emergency event ($emergencyType) with ID: $eventId.',
+      final payload = buildEmergencyEventPayload(
+        userId: uid,
+        installationId: installId,
+        deviceId: deviceId,
+        tripId: tripId,
+        latitude: latitude,
+        longitude: longitude,
+        emergencyType: emergencyType,
+      );
+
+      final done = Completer<void>();
+      void completeOnce() {
+        if (!done.isCompleted) {
+          done.complete();
+        }
+      }
+
+      DocumentReference<Map<String, dynamic>>? docRef;
+      final Future<void> writeFuture;
+      if (_emergencyWriteOverride != null) {
+        writeFuture = _emergencyWriteOverride(eventId, payload);
+      } else {
+        docRef = firestore!.collection('emergency_events').doc(eventId);
+        writeFuture = docRef.set(payload);
+      }
+
+      // Attach explicit handlers so delayed server rejections (e.g. PERMISSION_DENIED)
+      // after returning never surface as unhandled asynchronous errors.
+      writeFuture
+          .then((_) {
+            developer.log(
+              'FirebaseService: Successfully logged emergency event ($emergencyType) with ID: $eventId.',
+            );
+            completeOnce();
+          })
+          .catchError((Object e, StackTrace st) {
+            debugPrint(
+              '[LisKo-Firebase-Error] Failed to log emergency event ($emergencyType): $e',
+            );
+            developer.log(
+              'FirebaseService: Failed to log emergency event to Firestore. Error: $e',
+              error: e,
+              stackTrace: st,
+            );
+            completeOnce();
+          });
+
+      // Bounded read-only Source.cache poll to confirm local SQLite commit when
+      // offline without competing on FlutterFire's cachedThreadPool at T=0ms.
+      Future<void> pollLocalCache() async {
+        for (final delay in _cachePollDelays) {
+          if (done.isCompleted) return;
+          await Future<void>.delayed(delay);
+          if (done.isCompleted) return;
+          try {
+            final bool existsInCache;
+            if (_localCacheExistsOverride != null) {
+              existsInCache = await _localCacheExistsOverride(eventId);
+            } else if (docRef != null) {
+              final snap = await docRef.get(
+                const GetOptions(source: Source.cache),
+              );
+              existsInCache = snap.exists;
+            } else {
+              return;
+            }
+            if (existsInCache) {
+              developer.log(
+                'FirebaseService: Confirmed emergency event $eventId in local Firestore cache.',
+              );
+              completeOnce();
+              return;
+            }
+          } catch (_) {
+            // Source.cache throws 'unavailable' until LocalStore commits; continue polling.
+          }
+        }
+      }
+
+      unawaited(pollLocalCache());
+
+      await done.future.timeout(
+        writeTimeout,
+        onTimeout: () {
+          developer.log(
+            'FirebaseService: Emergency event $eventId write wait reached ${writeTimeout.inMilliseconds}ms ceiling; releasing caller.',
+          );
+          completeOnce();
+        },
       );
     } catch (e, st) {
       debugPrint(

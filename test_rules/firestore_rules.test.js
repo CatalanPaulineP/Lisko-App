@@ -68,6 +68,20 @@ describe('LisKo Firestore Security Rules Behavioral Emulator Tests', () => {
     };
   }
 
+  // Valid Emergency Event Document Helper Without Coordinate Keys
+  function getValidEmergencyEventWithoutCoords(userId, overrides = {}) {
+    return {
+      userId: userId,
+      installationId: 'inst_1792656876196_123456_654321',
+      deviceId: 'local_device',
+      tripId: 'trip_123',
+      emergencyType: 'SOS',
+      triggeredAt: new Date('2026-03-30T10:00:00Z'),
+      status: 'active',
+      ...overrides,
+    };
+  }
+
   // --------------------------------------------------------------------------
   // 1. UNAUTHENTICATED USERS
   // --------------------------------------------------------------------------
@@ -226,6 +240,228 @@ describe('LisKo Firestore Security Rules Behavioral Emulator Tests', () => {
     };
 
     await assertFails(userADb.collection('emergency_events').doc('event_bad').set(invalidEvent));
+  });
+
+  // --------------------------------------------------------------------------
+  // 5b. EMERGENCY EVENT OPTIONAL COORDINATE VALIDATION
+  // --------------------------------------------------------------------------
+  test('Emergency events with both latitude and longitude omitted are ALLOWED and remain immutable/owner-scoped', async () => {
+    const userADb = testEnv.authenticatedContext('user_a').firestore();
+    const userBDb = testEnv.authenticatedContext('user_b').firestore();
+    const sosDoc = userADb.collection('emergency_events').doc('event_omitted_sos');
+    const timeoutDoc = userADb.collection('emergency_events').doc('event_omitted_timeout');
+
+    await assertSucceeds(sosDoc.set(getValidEmergencyEventWithoutCoords('user_a')));
+    await assertSucceeds(
+      timeoutDoc.set(
+        getValidEmergencyEventWithoutCoords('user_a', { emergencyType: 'TIMEOUT_ESCALATION' })
+      )
+    );
+    await assertSucceeds(sosDoc.get());
+    await assertFails(userBDb.collection('emergency_events').doc('event_omitted_sos').get());
+    await assertFails(sosDoc.set({ status: 'resolved' }, { merge: true }));
+    await assertFails(sosDoc.delete());
+  });
+
+  test('Emergency events with both latitude and longitude explicitly null are ALLOWED and remain immutable/owner-scoped', async () => {
+    const userADb = testEnv.authenticatedContext('user_a').firestore();
+    const userBDb = testEnv.authenticatedContext('user_b').firestore();
+    const eventDoc = userADb.collection('emergency_events').doc('event_null_coords');
+
+    await assertSucceeds(
+      eventDoc.set(
+        getValidEmergencyEventWithoutCoords('user_a', {
+          latitude: null,
+          longitude: null,
+        })
+      )
+    );
+    await assertSucceeds(eventDoc.get());
+    await assertFails(userBDb.collection('emergency_events').doc('event_null_coords').get());
+    await assertFails(eventDoc.set({ latitude: 14.8, longitude: 120.9 }, { merge: true }));
+    await assertFails(eventDoc.delete());
+  });
+
+  test('Emergency events with valid (0, 0) and exact geographic boundary coordinates are ALLOWED', async () => {
+    const userADb = testEnv.authenticatedContext('user_a').firestore();
+
+    await assertSucceeds(
+      userADb.collection('emergency_events').doc('event_zero_int').set(
+        getValidEmergencyEventWithoutCoords('user_a', { latitude: 0, longitude: 0 })
+      )
+    );
+    await assertSucceeds(
+      userADb.collection('emergency_events').doc('event_zero_float').set(
+        getValidEmergencyEventWithoutCoords('user_a', { latitude: 0.0, longitude: 0.0 })
+      )
+    );
+    await assertSucceeds(
+      userADb.collection('emergency_events').doc('event_min_bounds').set(
+        getValidEmergencyEventWithoutCoords('user_a', { latitude: -90.0, longitude: -180.0 })
+      )
+    );
+    await assertSucceeds(
+      userADb.collection('emergency_events').doc('event_max_bounds').set(
+        getValidEmergencyEventWithoutCoords('user_a', { latitude: 90.0, longitude: 180.0 })
+      )
+    );
+  });
+
+  test('Emergency events with partial coordinates (only latitude or only longitude) are REJECTED', async () => {
+    const userADb = testEnv.authenticatedContext('user_a').firestore();
+
+    // Only latitude number, longitude omitted
+    await assertFails(
+      userADb.collection('emergency_events').doc('event_lat_only').set(
+        getValidEmergencyEventWithoutCoords('user_a', { latitude: 14.869725 })
+      )
+    );
+    // Only longitude number, latitude omitted
+    await assertFails(
+      userADb.collection('emergency_events').doc('event_lng_only').set(
+        getValidEmergencyEventWithoutCoords('user_a', { longitude: 120.999082 })
+      )
+    );
+    // Latitude number + longitude null
+    await assertFails(
+      userADb.collection('emergency_events').doc('event_lat_num_lng_null').set(
+        getValidEmergencyEventWithoutCoords('user_a', { latitude: 14.869725, longitude: null })
+      )
+    );
+    // Latitude null + longitude number
+    await assertFails(
+      userADb.collection('emergency_events').doc('event_lat_null_lng_num').set(
+        getValidEmergencyEventWithoutCoords('user_a', { latitude: null, longitude: 120.999082 })
+      )
+    );
+    // Latitude null + longitude omitted
+    await assertFails(
+      userADb.collection('emergency_events').doc('event_lat_null_only').set(
+        getValidEmergencyEventWithoutCoords('user_a', { latitude: null })
+      )
+    );
+    // Latitude omitted + longitude null
+    await assertFails(
+      userADb.collection('emergency_events').doc('event_lng_null_only').set(
+        getValidEmergencyEventWithoutCoords('user_a', { longitude: null })
+      )
+    );
+  });
+
+  test('Emergency events with out-of-range latitude or longitude are REJECTED', async () => {
+    const userADb = testEnv.authenticatedContext('user_a').firestore();
+
+    await assertFails(
+      userADb.collection('emergency_events').doc('event_lat_high').set(
+        getValidEmergencyEventWithoutCoords('user_a', { latitude: 90.0001, longitude: 120.9 })
+      )
+    );
+    await assertFails(
+      userADb.collection('emergency_events').doc('event_lat_low').set(
+        getValidEmergencyEventWithoutCoords('user_a', { latitude: -90.0001, longitude: 120.9 })
+      )
+    );
+    await assertFails(
+      userADb.collection('emergency_events').doc('event_lng_high').set(
+        getValidEmergencyEventWithoutCoords('user_a', { latitude: 14.8, longitude: 180.0001 })
+      )
+    );
+    await assertFails(
+      userADb.collection('emergency_events').doc('event_lng_low').set(
+        getValidEmergencyEventWithoutCoords('user_a', { latitude: 14.8, longitude: -180.0001 })
+      )
+    );
+  });
+
+  test('Emergency events with non-numeric or invalid coordinate types are REJECTED', async () => {
+    const userADb = testEnv.authenticatedContext('user_a').firestore();
+
+    await assertFails(
+      userADb.collection('emergency_events').doc('event_str_coords').set(
+        getValidEmergencyEventWithoutCoords('user_a', { latitude: '14.869725', longitude: '120.999082' })
+      )
+    );
+    await assertFails(
+      userADb.collection('emergency_events').doc('event_bool_coords').set(
+        getValidEmergencyEventWithoutCoords('user_a', { latitude: true, longitude: false })
+      )
+    );
+    await assertFails(
+      userADb.collection('emergency_events').doc('event_obj_coords').set(
+        getValidEmergencyEventWithoutCoords('user_a', { latitude: {}, longitude: [] })
+      )
+    );
+  });
+
+  test('Emergency events with NaN or Infinity coordinates are REJECTED', async () => {
+    const userADb = testEnv.authenticatedContext('user_a').firestore();
+
+    await assertFails(
+      userADb.collection('emergency_events').doc('event_nan_lat').set(
+        getValidEmergencyEventWithoutCoords('user_a', { latitude: Number.NaN, longitude: 120.9 })
+      )
+    );
+    await assertFails(
+      userADb.collection('emergency_events').doc('event_nan_lng').set(
+        getValidEmergencyEventWithoutCoords('user_a', { latitude: 14.8, longitude: Number.NaN })
+      )
+    );
+    await assertFails(
+      userADb.collection('emergency_events').doc('event_nan_both').set(
+        getValidEmergencyEventWithoutCoords('user_a', { latitude: Number.NaN, longitude: Number.NaN })
+      )
+    );
+    await assertFails(
+      userADb.collection('emergency_events').doc('event_pos_inf_lat').set(
+        getValidEmergencyEventWithoutCoords('user_a', { latitude: Number.POSITIVE_INFINITY, longitude: 120.9 })
+      )
+    );
+    await assertFails(
+      userADb.collection('emergency_events').doc('event_neg_inf_lat').set(
+        getValidEmergencyEventWithoutCoords('user_a', { latitude: Number.NEGATIVE_INFINITY, longitude: 120.9 })
+      )
+    );
+    await assertFails(
+      userADb.collection('emergency_events').doc('event_pos_inf_lng').set(
+        getValidEmergencyEventWithoutCoords('user_a', { latitude: 14.8, longitude: Number.POSITIVE_INFINITY })
+      )
+    );
+    await assertFails(
+      userADb.collection('emergency_events').doc('event_neg_inf_lng').set(
+        getValidEmergencyEventWithoutCoords('user_a', { latitude: 14.8, longitude: Number.NEGATIVE_INFINITY })
+      )
+    );
+  });
+
+  test('Emergency events without coordinates still enforce authentication, ownership, required keys, and strict key allowlist', async () => {
+    const unauthDb = testEnv.unauthenticatedContext().firestore();
+    const userADb = testEnv.authenticatedContext('user_a').firestore();
+    const userBDb = testEnv.authenticatedContext('user_b').firestore();
+
+    // Unauthenticated create without coordinates rejected
+    await assertFails(
+      unauthDb.collection('emergency_events').doc('event_unauth_nocoords').set(
+        getValidEmergencyEventWithoutCoords('user_a')
+      )
+    );
+    // Cross-user spoofed userId without coordinates rejected
+    await assertFails(
+      userBDb.collection('emergency_events').doc('event_spoof_nocoords').set(
+        getValidEmergencyEventWithoutCoords('user_a')
+      )
+    );
+    // Unexpected extra field rejected
+    await assertFails(
+      userADb.collection('emergency_events').doc('event_extra_field').set(
+        getValidEmergencyEventWithoutCoords('user_a', { locationError: 'GPS Disabled' })
+      )
+    );
+    // Missing required non-coordinate key (emergencyType) rejected
+    const missingRequired = getValidEmergencyEventWithoutCoords('user_a');
+    delete missingRequired.emergencyType;
+    await assertFails(
+      userADb.collection('emergency_events').doc('event_missing_req').set(missingRequired)
+    );
   });
 
   // --------------------------------------------------------------------------

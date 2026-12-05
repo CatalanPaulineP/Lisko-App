@@ -758,7 +758,7 @@ class _WalkthroughOverlayState extends State<WalkthroughOverlay>
             Positioned.fromRect(
               rect: targetRect,
               child: GestureDetector(
-                behavior: HitTestBehavior.translucent,
+                behavior: HitTestBehavior.opaque,
                 onTap: () {
                   if (step.targetPosition == TargetPosition.tripsTabIcon) {
                     widget.onTabChangeRequested(1);
