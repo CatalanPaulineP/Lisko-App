@@ -19,6 +19,7 @@ export 'faq_screen.dart';
 export 'home_tab.dart';
 export 'main_dashboard_screen.dart';
 export 'onboarding_flow.dart';
+export 'parent_account_screen.dart';
 export 'settings_tab.dart';
 export 'splash_screen.dart';
 export 'trips_tab.dart';
