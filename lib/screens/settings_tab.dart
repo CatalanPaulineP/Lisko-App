@@ -26,6 +26,7 @@ import '../services/firebase_service.dart';
 import '../services/local_storage_service.dart';
 import '../services/permission_service.dart';
 import 'faq_screen.dart';
+import 'parent_account_screen.dart';
 import 'sos_widget_detail_screen.dart';
 import 'user_guide_screen.dart';
 import '../services/location_service.dart';
@@ -437,6 +438,15 @@ class _SettingsTabState extends State<SettingsTab> with WidgetsBindingObserver {
     );
   }
 
+  void _openParentAccountScreen() {
+    Navigator.push(
+      context,
+      MaterialPageRoute<void>(
+        builder: (context) => const ParentAccountScreen(),
+      ),
+    );
+  }
+
   void _openUserGuideModal() {
     Navigator.push(
       context,
@@ -672,6 +682,27 @@ class _SettingsTabState extends State<SettingsTab> with WidgetsBindingObserver {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
+                  // Section: Connect with Parent / Guardian Card
+                  _buildSectionTitle('CONNECT WITH PARENT / GUARDIAN'),
+                  const SizedBox(height: 12),
+                  Container(
+                    decoration: _cardDecoration(),
+                    child: Column(
+                      children: [
+                        _buildActionRow(
+                          iconStr: AppIcons.person,
+                          semanticIcon: Icons.supervisor_account_rounded,
+                          iconBg: const Color(0xFFFFDAD8),
+                          iconColor: AppColors.primary,
+                          title: 'Parent / Guardian Account',
+                          subtitle: 'Connect with your parent or guardian',
+                          onTap: _openParentAccountScreen,
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 24),
+
                   // Section 1: Commute Presets & Geofencing Card
                   _buildSectionTitle('COMMUTE PRESETS & GEOFENCING'),
                   const SizedBox(height: 12),
