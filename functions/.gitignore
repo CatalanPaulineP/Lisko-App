@@ -1,0 +1,13 @@
+# Build output
+lib/
+
+# Dependencies
+node_modules/
+
+# Local emulator secrets & env overrides (never commit)
+.secret.local
+.env.local
+.env.*.local
+
+# Logs
+*.log

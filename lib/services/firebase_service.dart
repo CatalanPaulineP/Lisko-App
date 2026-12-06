@@ -36,12 +36,14 @@ class FirebaseService {
     : _useTestStub = true,
       _currentUidOverride = null,
       _signInAnonymouslyOverride = null,
+      _authStateStreamOverride = null,
       _emergencyWriteOverride = null,
       _tripWriteOverride = null,
       _onTripWriteOutcome = null,
       _localCacheExistsOverride = null,
       _installationIdOverride = null,
-      _cachePollDelays = _defaultCachePollDelays;
+      _cachePollDelays = _defaultCachePollDelays,
+      _authHydrationTimeout = _defaultAuthHydrationTimeout;
 
   /// Injectable constructor for deterministic unit testing of auth mutex,
   /// emergency payload construction, bounded trip writes, and cache confirmation.
@@ -49,6 +51,7 @@ class FirebaseService {
   FirebaseService.forTesting({
     String? Function()? currentUidOverride,
     Future<String?> Function()? signInAnonymouslyOverride,
+    Stream<String?> Function()? authStateStreamOverride,
     Future<void> Function(String eventId, Map<String, dynamic> payload)?
     emergencyWriteOverride,
     Future<void> Function(String tripId, Map<String, dynamic> payload)?
@@ -58,15 +61,18 @@ class FirebaseService {
     Future<bool> Function(String eventId)? localCacheExistsOverride,
     Future<String> Function()? installationIdOverride,
     List<Duration>? cachePollDelays,
+    Duration authHydrationTimeout = _defaultAuthHydrationTimeout,
   }) : _useTestStub = false,
        _currentUidOverride = currentUidOverride,
        _signInAnonymouslyOverride = signInAnonymouslyOverride,
+       _authStateStreamOverride = authStateStreamOverride,
        _emergencyWriteOverride = emergencyWriteOverride,
        _tripWriteOverride = tripWriteOverride,
        _onTripWriteOutcome = onTripWriteOutcome,
        _localCacheExistsOverride = localCacheExistsOverride,
        _installationIdOverride = installationIdOverride,
-       _cachePollDelays = cachePollDelays ?? _defaultCachePollDelays;
+       _cachePollDelays = cachePollDelays ?? _defaultCachePollDelays,
+       _authHydrationTimeout = authHydrationTimeout;
 
   static final Random _secureRandom = Random.secure();
 
@@ -76,7 +82,9 @@ class FirebaseService {
     final epochMs = (now ?? DateTime.now()).millisecondsSinceEpoch;
     final hexBuffer = StringBuffer();
     for (var i = 0; i < 8; i++) {
-      hexBuffer.write(_secureRandom.nextInt(256).toRadixString(16).padLeft(2, '0'));
+      hexBuffer.write(
+        _secureRandom.nextInt(256).toRadixString(16).padLeft(2, '0'),
+      );
     }
     return 'evt_${epochMs}_${hexBuffer.toString()}';
   }
@@ -92,9 +100,12 @@ class FirebaseService {
     Duration(milliseconds: 250),
   ];
 
+  static const Duration _defaultAuthHydrationTimeout = Duration(seconds: 5);
+
   final bool _useTestStub;
   final String? Function()? _currentUidOverride;
   final Future<String?> Function()? _signInAnonymouslyOverride;
+  final Stream<String?> Function()? _authStateStreamOverride;
   final Future<void> Function(String eventId, Map<String, dynamic> payload)?
   _emergencyWriteOverride;
   final Future<void> Function(String tripId, Map<String, dynamic> payload)?
@@ -108,6 +119,8 @@ class FirebaseService {
   final Future<bool> Function(String eventId)? _localCacheExistsOverride;
   final Future<String> Function()? _installationIdOverride;
   final List<Duration> _cachePollDelays;
+  final Duration _authHydrationTimeout;
+  bool _allowAnonymousSignIn = false;
 
   bool get _isTestEnvironment {
     if (!_useTestStub) return false;
@@ -140,10 +153,20 @@ class FirebaseService {
 
   Future<String?>? _authInFlight;
 
+  /// Controls whether this isolate may create its own anonymous account.
+  ///
+  /// The UI isolate may allow sign-in; background isolates should disable it
+  /// and only reuse an already authenticated UID.
+  void configureAuthPolicy({required bool allowSignIn}) {
+    _allowAnonymousSignIn = allowSignIn;
+  }
+
   /// Ensures Firebase Anonymous Authentication is initialized and returns the authenticated user ID.
   ///
-  /// Uses a shared in-flight Future mutex (`_authInFlight`) so concurrent callers
-  /// never launch duplicate `signInAnonymously()` requests.
+  /// Waits for the initial auth state before considering sign-in. A hydration
+  /// timeout or stream error fails closed and never creates an account.
+  /// Uses a shared in-flight Future mutex (`_authInFlight`) so concurrent
+  /// callers never launch duplicate `signInAnonymously()` requests.
   ///
   /// When [timeout] is provided, only the caller's wait is bounded; `_authInFlight`
   /// remains active until the underlying native sign-in settles, preventing
@@ -159,9 +182,10 @@ class FirebaseService {
   Future<String?> _ensureAnonymousAuthCore() async {
     if (_isTestEnvironment) return 'test_anonymous_uid';
 
+    final auth = _auth;
     final existingUid = _currentUidOverride != null
         ? _currentUidOverride()
-        : _auth?.currentUser?.uid;
+        : auth?.currentUser?.uid;
     if (existingUid != null && existingUid.isNotEmpty) {
       return existingUid;
     }
@@ -174,24 +198,41 @@ class FirebaseService {
     _authInFlight = completer.future;
 
     try {
-      if (_signInAnonymouslyOverride != null) {
-        final uid = await _signInAnonymouslyOverride();
-        completer.complete(uid);
+      final authStateStream =
+          _authStateStreamOverride?.call() ??
+          auth?.authStateChanges().map((user) => user?.uid);
+      if (authStateStream == null) {
+        completer.complete(null);
       } else {
-        final auth = _auth;
-        if (auth == null) {
+        final hydratedUid = await authStateStream.first.timeout(
+          _authHydrationTimeout,
+        );
+        if (hydratedUid != null) {
+          completer.complete(hydratedUid.isEmpty ? null : hydratedUid);
+        } else if (!_allowAnonymousSignIn) {
           completer.complete(null);
-        } else if (auth.currentUser != null) {
-          completer.complete(auth.currentUser!.uid);
         } else {
-          final credential = await auth.signInAnonymously();
-          final uid = credential.user?.uid;
-          developer.log('FirebaseService: Anonymous auth successful. UID: $uid');
-          completer.complete(uid);
+          final currentUid = _currentUidOverride != null
+              ? _currentUidOverride()
+              : auth?.currentUser?.uid;
+          if (currentUid != null && currentUid.isNotEmpty) {
+            completer.complete(currentUid);
+          } else if (_signInAnonymouslyOverride != null) {
+            completer.complete(await _signInAnonymouslyOverride());
+          } else if (auth == null) {
+            completer.complete(null);
+          } else {
+            final credential = await auth.signInAnonymously();
+            final uid = credential.user?.uid;
+            developer.log(
+              'FirebaseService: Anonymous auth successful. UID: $uid',
+            );
+            completer.complete(uid);
+          }
         }
       }
     } catch (e) {
-      developer.log('FirebaseService: Anonymous auth error: $e');
+      developer.log('FirebaseService: Auth hydration/sign-in error: $e');
       completer.complete(null);
     } finally {
       _authInFlight = null;

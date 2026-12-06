@@ -606,11 +606,12 @@ void main() {
 
       final service = FirebaseService.forTesting(
         currentUidOverride: () => currentUid,
+        authStateStreamOverride: () => Stream<String?>.value(null),
         signInAnonymouslyOverride: () {
           signInCalls++;
           return signInCompleter.future;
         },
-      );
+      )..configureAuthPolicy(allowSignIn: true);
 
       // Caller 1 times out while native signInAnonymously is still in flight
       final firstResult = await service.ensureAnonymousAuth(
@@ -689,11 +690,12 @@ void main() {
 
       final service = FirebaseService.forTesting(
         currentUidOverride: () => null,
+        authStateStreamOverride: () => Stream<String?>.value(null),
         signInAnonymouslyOverride: () => neverAuth.future,
         emergencyWriteOverride: (_, __) async {
           writeCalls++;
         },
-      );
+      )..configureAuthPolicy(allowSignIn: true);
 
       await service.logEmergencyEvent(
         eventId: 'evt_no_uid',

@@ -7,6 +7,7 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:vibration/vibration.dart';
 
 import '../firebase_options.dart';
+import 'firebase_emulator_config.dart';
 import 'firebase_service.dart';
 import 'geofence_service.dart';
 import 'local_storage_service.dart';
@@ -93,7 +94,8 @@ class BackgroundSosCountdownController {
     LocalStorageService? storage,
     DateTime Function()? nowProvider,
     String Function()? idGenerator,
-    required void Function(String event, Map<String, dynamic> payload) emitEvent,
+    required void Function(String event, Map<String, dynamic> payload)
+    emitEvent,
     required Future<void> Function() onBeforeCountdownStart,
     required Future<void> Function() onRestoreSafetyCheck,
     required Future<BgEmergencyDispatchResult> Function(
@@ -163,7 +165,9 @@ class BackgroundSosCountdownController {
   /// Rejects duplicate deliveries while recovering, counting down, or dispatching.
   /// Persists `pending_bg_sos_json` BEFORE starting the 5-second timer; if
   /// persistence fails, does NOT start the countdown and reports failure.
-  Future<bool> startCountdownFromAction(Map<String, dynamic>? activeTrip) async {
+  Future<bool> startCountdownFromAction(
+    Map<String, dynamic>? activeTrip,
+  ) async {
     if (isBusy || _isBgEscalating) {
       debugPrint(
         '[LisKo-BG-SOS] Ignoring duplicate kNotifActionSos while busy (state=$state, recovering=$_isRecoveringBgSos).',
@@ -498,7 +502,9 @@ class BackgroundSosCountdownController {
 
 BackgroundSosCountdownController? _bgSosController;
 
-BackgroundSosCountdownController _ensureBgSosController(ServiceInstance service) {
+BackgroundSosCountdownController _ensureBgSosController(
+  ServiceInstance service,
+) {
   return _bgSosController ??= BackgroundSosCountdownController(
     emitEvent: (event, payload) => service.invoke(event, payload),
     onBeforeCountdownStart: () async {
@@ -687,7 +693,10 @@ void onStart(ServiceInstance service) async {
         '[LisKo-BG-Diag] Firebase initialized in BackgroundService isolate',
       );
     }
-    await FirebaseService().ensureAnonymousAuth();
+    await FirebaseEmulatorConfig.configureIfEnabled();
+    final firebaseService = FirebaseService()
+      ..configureAuthPolicy(allowSignIn: false);
+    await firebaseService.ensureAnonymousAuth();
   } catch (e) {
     debugPrint(
       '[LisKo-BG-Diag] Firebase initialization notice in BackgroundService isolate: $e',

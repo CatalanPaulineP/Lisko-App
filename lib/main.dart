@@ -39,6 +39,7 @@ import 'screens/widget_sos_emergency_screen.dart';
 import 'services/local_storage_service.dart';
 import 'services/notification_service.dart';
 import 'services/background_service_setup.dart';
+import 'services/firebase_emulator_config.dart';
 import 'services/firebase_service.dart';
 
 export 'constants/app_colors.dart';
@@ -229,10 +230,15 @@ class _LaunchGateState extends State<_LaunchGate> {
 
   static Future<void> _initFirebaseSafely() async {
     try {
-      await Firebase.initializeApp(
-        options: DefaultFirebaseOptions.currentPlatform,
-      );
-      await FirebaseService().ensureAnonymousAuth();
+      if (Firebase.apps.isEmpty) {
+        await Firebase.initializeApp(
+          options: DefaultFirebaseOptions.currentPlatform,
+        );
+      }
+      await FirebaseEmulatorConfig.configureIfEnabled();
+      final firebaseService = FirebaseService()
+        ..configureAuthPolicy(allowSignIn: true);
+      await firebaseService.ensureAnonymousAuth();
     } catch (error) {
       debugPrint('Firebase initialization notice: $error');
     }

@@ -26,6 +26,31 @@ service cloud.firestore {
     }
 
     // --------------------------------------------------------------------------
+    // Helper Functions for Student–Parent Account Linking
+    // --------------------------------------------------------------------------
+
+    /// Verifies that the authenticated caller is listed in a server-managed
+    /// `activeParentUids` array. Fails closed if the field is missing or not a list.
+    function isListedActiveParent(data) {
+      return isAuthenticated()
+        && data != null
+        && 'activeParentUids' in data
+        && data.activeParentUids is list
+        && request.auth.uid in data.activeParentUids;
+    }
+
+    /// Safely checks whether the authenticated caller is currently listed in
+    /// `students/{studentUid}.activeParentUids` (server-managed via Cloud Functions).
+    /// Fails closed if the student document or `activeParentUids` is missing.
+    function isActiveParentOf(studentUid) {
+      let studentPath = /databases/$(database)/documents/students/$(studentUid);
+      return isAuthenticated()
+        && studentUid is string
+        && exists(studentPath)
+        && isListedActiveParent(get(studentPath).data);
+    }
+
+    // --------------------------------------------------------------------------
     // Helper Validation Functions for `trips`
     // --------------------------------------------------------------------------
 
@@ -146,8 +171,9 @@ service cloud.firestore {
     // `trips` Collection Rules
     // --------------------------------------------------------------------------
     match /trips/{tripId} {
-      // Only document owner can read their own trips
-      allow read: if isOwner(resource.data.userId);
+      // Document owner or currently active linked parent can read trips
+      allow read: if isOwner(resource.data.userId)
+                  || isActiveParentOf(resource.data.userId);
 
       // Allow creating new trip documents conforming to schema with matching userId
       allow create: if isAuthenticated() && isValidTripSchema(request.resource.data);
@@ -168,8 +194,9 @@ service cloud.firestore {
     // `emergency_events` Collection Rules (Immutable Audit Trail)
     // --------------------------------------------------------------------------
     match /emergency_events/{eventId} {
-      // Only document owner can read their own emergency events
-      allow read: if isOwner(resource.data.userId);
+      // Document owner or currently active linked parent can read emergency events
+      allow read: if isOwner(resource.data.userId)
+                  || isActiveParentOf(resource.data.userId);
 
       // Allow creating new emergency event logs conforming to schema with matching userId
       allow create: if isAuthenticated() && isValidEmergencyEventSchema(request.resource.data);
@@ -204,6 +231,59 @@ service cloud.firestore {
 
       // Disallow client listing, updates, and deletions (only backend Admin SDK can process/delete)
       allow list, update, delete: if false;
+    }
+
+    // --------------------------------------------------------------------------
+    // `students` Collection Rules (Server-Managed Parent Access List)
+    // --------------------------------------------------------------------------
+    match /students/{studentUid} {
+      // Student owner or an active linked parent can fetch the student document
+      allow get: if isOwner(studentUid)
+                 || (resource != null && isListedActiveParent(resource.data));
+
+      // Parents may list only student documents where their UID is in activeParentUids
+      // (requires `.where('activeParentUids', 'array-contains', uid)` query)
+      allow list: if isAuthenticated()
+                  && request.auth.uid in resource.data.activeParentUids;
+
+      // Server-managed exclusively via Cloud Functions (`activeParentUids` cannot be client-mutated)
+      allow create, update, delete: if false;
+    }
+
+    // --------------------------------------------------------------------------
+    // `parents` Collection Rules (Server-Managed Owner-Only Parent Profiles)
+    // --------------------------------------------------------------------------
+    match /parents/{parentUid} {
+      // Only the authenticated parent owner can fetch their own profile (no listing allowed)
+      allow get: if isOwner(parentUid);
+
+      // Server-managed exclusively via Cloud Functions
+      allow list, create, update, delete: if false;
+    }
+
+    // --------------------------------------------------------------------------
+    // `account_links` Collection Rules (Server-Managed Linking State)
+    // --------------------------------------------------------------------------
+    match /account_links/{pairId} {
+      // Only the student or parent in the pair may read their relationship document
+      allow get, list: if isAuthenticated()
+                       && resource != null
+                       && (request.auth.uid == resource.data.studentUid
+                           || request.auth.uid == resource.data.parentUid);
+
+      // All relationship state transitions are server-managed via Cloud Functions
+      allow create, update, delete: if false;
+    }
+
+    // --------------------------------------------------------------------------
+    // Server-Only Linking Collections (Explicit Client Deny)
+    // --------------------------------------------------------------------------
+    match /linking_codes/{codeHash} {
+      allow read, write: if false;
+    }
+
+    match /linking_rate_limits/{bucketKey} {
+      allow read, write: if false;
     }
 
     // --------------------------------------------------------------------------

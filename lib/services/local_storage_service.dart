@@ -859,6 +859,44 @@ class LocalStorageService {
       return false;
     }
   }
+
+  /// Key caching the last server-confirmed Student Full Name for offline display only.
+  /// Never treated as proof that the profile is currently saved in Firestore.
+  static const _cachedStudentFullNameKey = 'cached_student_full_name';
+
+  /// Reads the locally cached Student Full Name, or `null` if none is cached.
+  Future<String?> readCachedStudentFullName() async {
+    try {
+      final preferences = await SharedPreferences.getInstance();
+      final value = preferences.getString(_cachedStudentFullNameKey)?.trim();
+      if (value == null || value.isEmpty) return null;
+      return value;
+    } catch (e, st) {
+      developer.log(
+        'Failed to read cached student full name from SharedPreferences',
+        error: e,
+        stackTrace: st,
+      );
+      return null;
+    }
+  }
+
+  /// Caches a server-confirmed Student Full Name locally for quick/offline display.
+  Future<bool> saveCachedStudentFullName(String fullName) async {
+    try {
+      final normalized = fullName.trim().replaceAll(RegExp(r'\s+'), ' ');
+      if (normalized.isEmpty) return false;
+      final preferences = await SharedPreferences.getInstance();
+      return await preferences.setString(_cachedStudentFullNameKey, normalized);
+    } catch (e, st) {
+      developer.log(
+        'Failed to write cached student full name to SharedPreferences',
+        error: e,
+        stackTrace: st,
+      );
+      return false;
+    }
+  }
 }
 
 class TripRecord {

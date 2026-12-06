@@ -3,7 +3,27 @@
     "rules": "firestore.rules",
     "indexes": "firestore.indexes.json"
   },
+  "functions": [
+    {
+      "source": "functions",
+      "codebase": "default",
+      "runtime": "nodejs20",
+      "ignore": [
+        "node_modules",
+        ".git",
+        "firebase-debug.log",
+        "firebase-debug.*.log",
+        "*.local"
+      ],
+      "predeploy": [
+        "npm --prefix \"$RESOURCE_DIR\" run build"
+      ]
+    }
+  ],
   "emulators": {
+    "functions": {
+      "port": 5001
+    },
     "firestore": {
       "port": 8080
     },
@@ -20,7 +40,7 @@
       "android": {
         "default": {
           "projectId": "lisko-25162",
-          "appId": "1:716666460286:android:c108c0cb7a6c18d0b0e02f",
+          "appId": "1:716666460286:android:3ebc985de98676b7b0e02f",
           "fileOutput": "android/app/google-services.json"
         }
       },
@@ -28,7 +48,7 @@
         "lib/firebase_options.dart": {
           "projectId": "lisko-25162",
           "configurations": {
-            "android": "1:716666460286:android:c108c0cb7a6c18d0b0e02f"
+            "android": "1:716666460286:android:3ebc985de98676b7b0e02f"
           }
         }
       }
