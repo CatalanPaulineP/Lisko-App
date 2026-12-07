@@ -43,6 +43,9 @@ class SettingsTab extends StatefulWidget {
     this.sosWidgetKey,
     this.isWalkthroughActive = false,
     this.walkthroughStep = 0,
+    this.initialHomeLat,
+    this.initialHomeLng,
+    this.onHomeCoordinatesSaved,
     required this.onReplayWalkthrough,
   });
 
@@ -52,6 +55,9 @@ class SettingsTab extends StatefulWidget {
   final GlobalKey? sosWidgetKey;
   final bool isWalkthroughActive;
   final int walkthroughStep;
+  final double? initialHomeLat;
+  final double? initialHomeLng;
+  final void Function(double lat, double lng)? onHomeCoordinatesSaved;
   final void Function(int startStepIndex, int endStepIndex, int targetTab)
   onReplayWalkthrough;
 
@@ -77,6 +83,8 @@ class _SettingsTabState extends State<SettingsTab> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    _homeLat = widget.initialHomeLat;
+    _homeLng = widget.initialHomeLng;
     WidgetsBinding.instance.addObserver(this);
     _loadSettings();
     _checkPermissions();
@@ -126,7 +134,10 @@ class _SettingsTabState extends State<SettingsTab> with WidgetsBindingObserver {
     final protectContacts = await _storage.readProtectContactsEnabled();
     if (mounted) {
       setState(() {
-        if (hasHome) {
+        if (widget.initialHomeLat != null && widget.initialHomeLng != null) {
+          _homeLat = widget.initialHomeLat;
+          _homeLng = widget.initialHomeLng;
+        } else if (hasHome) {
           _homeLat = homeCoords['latitude'];
           _homeLng = homeCoords['longitude'];
         } else {
@@ -231,6 +242,7 @@ class _SettingsTabState extends State<SettingsTab> with WidgetsBindingObserver {
               _homeLng = lng;
             });
           }
+          widget.onHomeCoordinatesSaved?.call(lat, lng);
         },
       ),
     );
@@ -686,8 +698,8 @@ class _SettingsTabState extends State<SettingsTab> with WidgetsBindingObserver {
                           iconBg: const Color(0xFFFFDAD8),
                           iconColor: AppColors.primary,
                           title: 'Home Location Pin',
-                          subtitle: _homeLat != null
-                              ? 'Your saved home location'
+                          subtitle: _homeLat != null && _homeLng != null
+                              ? '${_homeLat!.toStringAsFixed(4)}, ${_homeLng!.toStringAsFixed(4)}'
                               : 'Tap to set home coordinates',
                           onTap: _openHomeGeofenceModal,
                         ),
@@ -1782,8 +1794,8 @@ class _SetHomeGeofenceModalState extends State<SetHomeGeofenceModal> {
                         ),
                         const SizedBox(height: 3),
                         Text(
-                          widget.currentLat != null
-                              ? 'Auto-arrival trigger at home'
+                          widget.currentLat != null && widget.currentLng != null
+                              ? 'Current home: ${widget.currentLat!.toStringAsFixed(4)}, ${widget.currentLng!.toStringAsFixed(4)}'
                               : 'No home location set',
                           style: GoogleFonts.plusJakartaSans(
                             fontSize: 13,

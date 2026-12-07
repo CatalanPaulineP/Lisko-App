@@ -664,6 +664,19 @@ class LocalStorageService {
       return false;
     }
   }
+
+  /// Clears custom Home geofence coordinates from local storage.
+  Future<bool> clearHomeCoordinates() async {
+    try {
+      final preferences = await SharedPreferences.getInstance();
+      await preferences.remove(_homeLatKey);
+      await preferences.remove(_homeLngKey);
+      await preferences.remove(_homeRadiusKey);
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
 }
 
 class TripRecord {

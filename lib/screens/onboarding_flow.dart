@@ -5,12 +5,13 @@
 // Role & Architectural Context:
 // Multi-step progressive setup wizard configuring student safety permissions and
 // emergency contacts prior to dashboard access:
-// - Step 1: Notification Permission (`NotificationPermissionScreen`)
-// - Step 2: Initial Safety Setup checklist (`InitialSafetySetupScreen`)
+// - Step 1: Initial Safety Setup checklist (`InitialSafetySetupScreen`)
+// - Step 2: Notification Permission (`NotificationPermissionScreen`)
 // - Step 3: Add Trusted Contacts (`AddTrustedContactsScreen` with manual entry form,
 //           Philippine phone input container, zero-stripping formatter, and import sheet)
 // - Step 4: SMS Permission (`SmsPermissionScreen` with privacy disclaimers)
 // - Step 5: Location Geofencing (`LocationPermissionScreen` with zero-surveillance notice)
+// - Step 6: Home Location Coordinates (`HomeLocationSetupScreen` placeholder)
 // - Final: "You're Ready!" completion summary (`SetupReadyScreen`)
 //
 // Smart Philippine Phone Validation & Zero-Blocker Logic:
@@ -20,7 +21,7 @@
 // - Unifies input with the fixed `+63` prefix into standard E.164-compatible strings (`+63 9XXXXXXXXX`).
 //
 // ISO/IEC 25010 Software Quality Standards Alignment:
-// - Usability (Progressive Disclosure & Guidance): Clear step indicators (`Step N of 5`)
+// - Usability (Progressive Disclosure & Guidance): Clear step indicators (`Step N of 6`)
 //   and non-blocking navigation allow users to complete setup without overwhelming cognitive load.
 // - Functional Suitability & Privacy: Strict zero-surveillance transparency: locations
 //   are only monitored during active trips and SMS messages are only dispatched during emergencies.
@@ -36,6 +37,7 @@ import 'package:google_fonts/google_fonts.dart';
 import '../constants/app_colors.dart';
 import '../constants/app_icons.dart';
 import '../services/local_storage_service.dart';
+import '../services/location_service.dart';
 import '../services/permission_service.dart';
 import '../widgets/action_buttons.dart';
 import '../widgets/app_icon.dart';
@@ -102,6 +104,15 @@ class InitialSafetySetupScreen extends StatelessWidget {
             semanticIcon: Icons.location_on_rounded,
             title: 'Allow Location Permission',
             subtitle: 'Share your trip location with trusted contacts.',
+            iconBackground: AppColors.primaryContainer,
+            iconColor: AppColors.primary,
+          ),
+          SizedBox(height: 12),
+          SetupCard(
+            icon: AppIcons.home,
+            semanticIcon: Icons.home_rounded,
+            title: 'Add Home Location Coordinates',
+            subtitle: 'Set your home coordinates for safe arrival monitoring.',
             iconBackground: AppColors.primaryContainer,
             iconColor: AppColors.primary,
           ),
@@ -567,7 +578,7 @@ class LocationAccessScreen extends StatelessWidget {
   const LocationAccessScreen({super.key});
 
   void _finishSetup(BuildContext context) {
-    Navigator.push(context, createRoute(const SetupCompleteScreen()));
+    Navigator.push(context, createRoute(const HomeLocationSetupScreen()));
   }
 
   @override
@@ -609,12 +620,340 @@ class LocationAccessScreen extends StatelessWidget {
 }
 
 // =============================================================================
+// STEP 6: HOME LOCATION SETUP SCREEN
+// =============================================================================
+
+/// Step 6: Home Location Setup Screen.
+class HomeLocationSetupScreen extends StatefulWidget {
+  const HomeLocationSetupScreen({super.key});
+
+  @override
+  State<HomeLocationSetupScreen> createState() => _HomeLocationSetupScreenState();
+}
+
+class _HomeLocationSetupScreenState extends State<HomeLocationSetupScreen> {
+  final TextEditingController _latController = TextEditingController();
+  final TextEditingController _lngController = TextEditingController();
+  bool _isFetchingGps = false;
+
+  @override
+  void dispose() {
+    _latController.dispose();
+    _lngController.dispose();
+    super.dispose();
+  }
+
+  bool get _isFormValid {
+    final latText = _latController.text.trim();
+    final lngText = _lngController.text.trim();
+    if (latText.isEmpty || lngText.isEmpty) return false;
+    final lat = double.tryParse(latText);
+    final lng = double.tryParse(lngText);
+    if (lat == null || lng == null) return false;
+    if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return false;
+    return true;
+  }
+
+  Future<void> _useCurrentGPS() async {
+    setState(() {
+      _isFetchingGps = true;
+    });
+    try {
+      final result = await LocationService().acquireEmergencyLocation(
+        maxWait: const Duration(seconds: 25),
+      );
+
+      if (result.hasValidCoordinates && mounted) {
+        setState(() {
+          _latController.text = result.latitude.toString();
+          _lngController.text = result.longitude.toString();
+          _isFetchingGps = false;
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Current GPS location captured successfully.'),
+          ),
+        );
+      } else if (mounted) {
+        setState(() {
+          _isFetchingGps = false;
+        });
+        final err = result.locationError ?? 'Location Unavailable';
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to obtain current location: $err')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _isFetchingGps = false;
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to obtain current location: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _saveAndProceed() async {
+    if (!_isFormValid) return;
+
+    final lat = double.parse(_latController.text.trim());
+    final lng = double.parse(_lngController.text.trim());
+
+    await const LocalStorageService().saveHomeCoordinates(
+      latitude: lat,
+      longitude: lng,
+    );
+
+    if (!mounted) return;
+    Navigator.push(
+      context,
+      createRoute(
+        SetupCompleteScreen(
+          isHomeLocationSet: true,
+          initialHomeLat: lat,
+          initialHomeLng: lng,
+        ),
+      ),
+    );
+  }
+
+  Future<void> _skipForNow() async {
+    _latController.clear();
+    _lngController.clear();
+    await const LocalStorageService().clearHomeCoordinates();
+
+    if (!mounted) return;
+    Navigator.push(
+      context,
+      createRoute(
+        const SetupCompleteScreen(
+          isHomeLocationSet: false,
+          initialHomeLat: null,
+          initialHomeLng: null,
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SetupScaffold(
+      step: 6,
+      title: 'Add Home Location Coordinates',
+      subtitle: 'Set your home coordinates for safe arrival monitoring.',
+      bottom: Column(
+        children: [
+          PrimaryButton(
+            label: 'Save Coordinates',
+            iconifyIcon: AppIcons.check,
+            icon: Icons.check_rounded,
+            onPressed: _isFormValid ? _saveAndProceed : null,
+          ),
+          const SizedBox(height: 8),
+          SecondaryButton(
+            label: 'Skip for Now',
+            onPressed: _skipForNow,
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // GPS Reminder Notice Box
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: const Color(0xFFFFF2F3),
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: const Color(0xFFFFCDD2), width: 1.2),
+            ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Container(
+                  width: 40,
+                  height: 40,
+                  decoration: BoxDecoration(
+                    color: AppColors.primaryContainer,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: const Center(
+                    child: Icon(
+                      Icons.my_location_rounded,
+                      color: AppColors.primary,
+                      size: 22,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 14),
+                const Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        "Turn on your device's GPS to automatically acquire your current Home Location coordinates.",
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          height: 1.4,
+                          color: AppColors.header,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      SizedBox(height: 8),
+                      Text(
+                        "Not at home right now? You can skip this step and set your coordinates later in Settings once you get home.",
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          height: 1.4,
+                          color: AppColors.body,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 24),
+          // Outlined Full-Width Button to Use Current GPS Location
+          SizedBox(
+            width: double.infinity,
+            height: 52,
+            child: OutlinedButton.icon(
+              onPressed: _isFetchingGps ? null : _useCurrentGPS,
+              icon: _isFetchingGps
+                  ? const SizedBox(
+                      width: 20,
+                      height: 20,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: AppColors.primary,
+                      ),
+                    )
+                  : const Icon(
+                      Icons.my_location_rounded,
+                      color: AppColors.primary,
+                      size: 20,
+                    ),
+              label: Text(
+                _isFetchingGps
+                    ? 'Acquiring GPS...'
+                    : 'Use Current GPS Location',
+                style: const TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w700,
+                  color: AppColors.primary,
+                ),
+              ),
+              style: OutlinedButton.styleFrom(
+                side: const BorderSide(color: AppColors.primary, width: 1.5),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 16),
+          // Side-by-Side Input Row for Latitude & Longitude
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _latController,
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
+                  onChanged: (_) => setState(() {}),
+                  decoration: InputDecoration(
+                    labelText: 'Latitude',
+                    hintText: 'e.g. 14.8512',
+                    filled: true,
+                    fillColor: AppColors.card,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: const BorderSide(color: AppColors.border),
+                    ),
+                    enabledBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: const BorderSide(color: AppColors.border),
+                    ),
+                    focusedBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: const BorderSide(
+                        color: AppColors.primary,
+                        width: 1.5,
+                      ),
+                    ),
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 15,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: TextField(
+                  controller: _lngController,
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
+                  onChanged: (_) => setState(() {}),
+                  decoration: InputDecoration(
+                    labelText: 'Longitude',
+                    hintText: 'e.g. 120.9856',
+                    filled: true,
+                    fillColor: AppColors.card,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: const BorderSide(color: AppColors.border),
+                    ),
+                    enabledBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: const BorderSide(color: AppColors.border),
+                    ),
+                    focusedBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: const BorderSide(
+                        color: AppColors.primary,
+                        width: 1.5,
+                      ),
+                    ),
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 15,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// =============================================================================
 // STEP 6: SETUP COMPLETE SCREEN
 // =============================================================================
 
 /// Setup Complete Screen confirming user readiness with spring and sequential animations.
 class SetupCompleteScreen extends StatefulWidget {
-  const SetupCompleteScreen({super.key});
+  const SetupCompleteScreen({
+    super.key,
+    this.isHomeLocationSet = false,
+    this.initialHomeLat,
+    this.initialHomeLng,
+  });
+
+  final bool isHomeLocationSet;
+  final double? initialHomeLat;
+  final double? initialHomeLng;
 
   @override
   State<SetupCompleteScreen> createState() => _SetupCompleteScreenState();
@@ -657,60 +996,79 @@ class _SetupCompleteScreenState extends State<SetupCompleteScreen>
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: AppColors.canvas,
-      body: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 26, 20, 20),
+    return PopScope(
+      canPop: false,
+      child: Scaffold(
+        backgroundColor: AppColors.canvas,
+        body: SafeArea(
           child: Column(
             children: [
-              const SizedBox(height: 34),
-              SuccessIllustration(
-                scaleAnimation: _checkScale,
-                opacityAnimation: _checkOpacity,
-              ),
-              const SizedBox(height: 28),
-              Text(
-                "You're Ready!",
-                textAlign: TextAlign.center,
-                style: GoogleFonts.plusJakartaSans(
-                  fontSize: 28,
-                  fontWeight: FontWeight.w800,
-                  color: AppColors.header,
+              Expanded(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(20, 16, 20, 16),
+                  child: Column(
+                    children: [
+                      const SizedBox(height: 12),
+                      SuccessIllustration(
+                        scaleAnimation: _checkScale,
+                        opacityAnimation: _checkOpacity,
+                      ),
+                      const SizedBox(height: 20),
+                      Text(
+                        "You're Ready!",
+                        textAlign: TextAlign.center,
+                        style: GoogleFonts.plusJakartaSans(
+                          fontSize: 28,
+                          fontWeight: FontWeight.w800,
+                          color: AppColors.header,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      const Text(
+                        'Your safety setup has been completed successfully. You can now begin using Lisko.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: 15,
+                          height: 1.5,
+                          color: AppColors.body,
+                        ),
+                      ),
+                      const SizedBox(height: 20),
+                      SetupChecklist(
+                        controller: _controller,
+                        isHomeLocationSet: widget.isHomeLocationSet,
+                      ),
+                    ],
+                  ),
                 ),
               ),
-              const SizedBox(height: 12),
-              const Text(
-                'Your safety setup has been completed successfully. You can now begin using Lisko.',
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: 15,
-                  height: 1.5,
-                  color: AppColors.body,
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+                child: PrimaryButton(
+                  label: 'Go to Home',
+                  iconifyIcon: AppIcons.home,
+                  icon: Icons.home_rounded,
+                  onPressed: () async {
+                    await const LocalStorageService().setSetupCompleted(true);
+                    await const LocalStorageService().saveWalkthroughCompleted(
+                      false,
+                    );
+                    if (!context.mounted) return;
+                    Navigator.pushAndRemoveUntil(
+                      context,
+                      createRoute(
+                        HomeScreen(
+                          initialHomeLat:
+                              widget.isHomeLocationSet ? widget.initialHomeLat : null,
+                          initialHomeLng:
+                              widget.isHomeLocationSet ? widget.initialHomeLng : null,
+                        ),
+                        transition: RouteTransition.fadeThrough,
+                      ),
+                      (route) => false,
+                    );
+                  },
                 ),
-              ),
-              const SizedBox(height: 28),
-              SetupChecklist(controller: _controller),
-              const Spacer(),
-              PrimaryButton(
-                label: 'Go to Home',
-                iconifyIcon: AppIcons.home,
-                icon: Icons.home_rounded,
-                onPressed: () async {
-                  await const LocalStorageService().setSetupCompleted(true);
-                  await const LocalStorageService().saveWalkthroughCompleted(
-                    false,
-                  );
-                  if (!context.mounted) return;
-                  Navigator.pushAndRemoveUntil(
-                    context,
-                    createRoute(
-                      const HomeScreen(),
-                      transition: RouteTransition.fadeThrough,
-                    ),
-                    (route) => false,
-                  );
-                },
               ),
             ],
           ),
@@ -2905,6 +3263,144 @@ class LocationInfoBox extends StatelessWidget {
   }
 }
 
+class HomeLocationIllustration extends StatefulWidget {
+  const HomeLocationIllustration({super.key});
+
+  @override
+  State<HomeLocationIllustration> createState() =>
+      _HomeLocationIllustrationState();
+}
+
+class _HomeLocationIllustrationState extends State<HomeLocationIllustration>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 1800),
+  );
+
+  late final Animation<double> _floatOffset = Tween<double>(
+    begin: 0.0,
+    end: -6.0,
+  ).animate(CurvedAnimation(parent: _controller, curve: Curves.easeInOutSine));
+
+  late final Animation<double> _scaleAnimation = Tween<double>(
+    begin: 0.98,
+    end: 1.03,
+  ).animate(CurvedAnimation(parent: _controller, curve: Curves.easeInOutSine));
+
+  @override
+  void initState() {
+    super.initState();
+    if (_isTestMode) {
+      _controller.forward();
+    } else {
+      _controller.repeat(reverse: true);
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return RepaintBoundary(
+      child: AnimatedBuilder(
+        animation: _controller,
+        builder: (context, _) {
+          return Transform.translate(
+            offset: Offset(0, _floatOffset.value),
+            child: Transform.scale(
+              scale: _scaleAnimation.value,
+              child: Container(
+                width: 148,
+                height: 148,
+                decoration: BoxDecoration(
+                  color: AppColors.primaryContainer,
+                  borderRadius: BorderRadius.circular(42),
+                  boxShadow: [
+                    BoxShadow(
+                      color: AppColors.primary.withValues(alpha: 0.18),
+                      blurRadius: 20,
+                      spreadRadius: 2,
+                      offset: const Offset(0, 6),
+                    ),
+                  ],
+                ),
+                child: Center(
+                  child: Container(
+                    width: 88,
+                    height: 88,
+                    decoration: BoxDecoration(
+                      color: AppColors.card,
+                      borderRadius: BorderRadius.circular(26),
+                      boxShadow: const [
+                        BoxShadow(
+                          color: Color(0x100F172A),
+                          blurRadius: 12,
+                          offset: Offset(0, 5),
+                        ),
+                      ],
+                    ),
+                    child: const Center(
+                      child: AppIcon.featureLarge(
+                        AppIcons.home,
+                        color: AppColors.primary,
+                        semanticIcon: Icons.home_rounded,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+class HomeLocationInfoBox extends StatelessWidget {
+  const HomeLocationInfoBox({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+      decoration: BoxDecoration(
+        color: AppColors.primaryContainer.withValues(alpha: 0.45),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: AppColors.primary.withValues(alpha: 0.30)),
+      ),
+      child: const Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          AppIcon.standard(
+            AppIcons.home,
+            color: AppColors.primary,
+            semanticIcon: Icons.home_rounded,
+          ),
+          SizedBox(width: 12),
+          Expanded(
+            child: Text(
+              'Home coordinates ensure Lisko knows when you have safely arrived.',
+              style: TextStyle(
+                fontSize: 13,
+                height: 1.45,
+                color: AppColors.header,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class SuccessIllustration extends StatelessWidget {
   const SuccessIllustration({
     super.key,
@@ -3004,9 +3500,14 @@ class SuccessIllustration extends StatelessWidget {
 }
 
 class SetupChecklist extends StatefulWidget {
-  const SetupChecklist({super.key, this.controller});
+  const SetupChecklist({
+    super.key,
+    this.controller,
+    this.isHomeLocationSet = false,
+  });
 
   final AnimationController? controller;
+  final bool isHomeLocationSet;
 
   @override
   State<SetupChecklist> createState() => _SetupChecklistState();
@@ -3017,10 +3518,12 @@ class _SetupChecklistState extends State<SetupChecklist> {
   bool _contactsReady = true;
   bool _smsReady = true;
   bool _locReady = true;
+  late bool _homeLocReady;
 
   @override
   void initState() {
     super.initState();
+    _homeLocReady = widget.isHomeLocationSet;
     _checkSetupStatuses();
   }
 
@@ -3041,6 +3544,7 @@ class _SetupChecklistState extends State<SetupChecklist> {
       _contactsReady = contacts.isNotEmpty;
       _smsReady = sms;
       _locReady = loc && gps;
+      _homeLocReady = widget.isHomeLocationSet;
     });
   }
 
@@ -3051,6 +3555,7 @@ class _SetupChecklistState extends State<SetupChecklist> {
       MapEntry('Trusted Contacts Added', _contactsReady),
       MapEntry('SMS Enabled', _smsReady),
       MapEntry('Location Enabled', _locReady),
+      MapEntry('Home Location Coordinates Set', _homeLocReady),
     ];
 
     return Container(
@@ -3076,8 +3581,8 @@ class _SetupChecklistState extends State<SetupChecklist> {
             return _buildCheckItem(item.key, item.value);
           }
 
-          final startInterval = 0.25 + (index * 0.12);
-          final endInterval = (startInterval + 0.28).clamp(0.0, 1.0);
+          final startInterval = 0.20 + (index * 0.10);
+          final endInterval = (startInterval + 0.25).clamp(0.0, 1.0);
 
           final slideAnimation =
               Tween<Offset>(
@@ -3125,6 +3630,9 @@ class _SetupChecklistState extends State<SetupChecklist> {
   }
 
   Widget _buildCheckItem(String label, bool isReady) {
+    final showActionNeededPill =
+        !isReady && label != 'Home Location Coordinates Set';
+
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 6),
       child: Center(
@@ -3148,10 +3656,13 @@ class _SetupChecklistState extends State<SetupChecklist> {
                 color: isReady ? AppColors.header : AppColors.body,
               ),
             ),
-            if (!isReady) ...[
+            if (showActionNeededPill) ...[
               const SizedBox(width: 8),
               Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 8,
+                  vertical: 2,
+                ),
                 decoration: BoxDecoration(
                   color: const Color(0xFFFEF3C7),
                   borderRadius: BorderRadius.circular(10),

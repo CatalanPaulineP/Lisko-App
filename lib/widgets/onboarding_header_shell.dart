@@ -3,7 +3,7 @@
 // File: lib/widgets/onboarding_header_shell.dart
 //
 // Role & Architectural Context:
-// Structural framework for the 5-step onboarding wizard. Unifies top navigation,
+// Structural framework for the 6-step onboarding wizard. Unifies top navigation,
 // segmented progress visualization, page layout scroll containers, and bottom
 // action CTA anchors into a cohesive `SetupScaffold`.
 //
@@ -28,7 +28,7 @@ import 'app_icon.dart';
 class TopHeader extends StatefulWidget {
   const TopHeader({super.key, required this.step, this.onBack});
 
-  /// Current active step (1 through 5).
+  /// Current active step (1 through 6).
   final int step;
 
   /// Optional custom back navigation callback. Falls back to `Navigator.pop(context)`.
@@ -77,7 +77,7 @@ class _TopHeaderState extends State<TopHeader> {
               ),
               const SizedBox(width: 4),
               Text(
-                'Step ${widget.step} of 5',
+                'Step ${widget.step} of 6',
                 style: const TextStyle(
                   fontSize: 14,
                   fontWeight: FontWeight.w700,
@@ -97,7 +97,7 @@ class _TopHeaderState extends State<TopHeader> {
   }
 }
 
-/// 5-segment progress bar reflecting the onboarding step.
+/// 6-segment progress bar reflecting the onboarding step.
 class SegmentedProgress extends StatelessWidget {
   const SegmentedProgress({super.key, required this.filled});
 
@@ -107,7 +107,7 @@ class SegmentedProgress extends StatelessWidget {
   Widget build(BuildContext context) {
     return Row(
       children: List.generate(
-        5,
+        6,
         (index) => Expanded(
           child: Container(
             height: 5,

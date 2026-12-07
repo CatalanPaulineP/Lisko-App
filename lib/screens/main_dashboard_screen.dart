@@ -57,7 +57,14 @@ import 'emergency_alert_screen.dart';
 
 /// Main container screen hosting the bottom navigation bar and active trip state.
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key});
+  const HomeScreen({
+    super.key,
+    this.initialHomeLat,
+    this.initialHomeLng,
+  });
+
+  final double? initialHomeLat;
+  final double? initialHomeLng;
 
   @override
   HomeScreenState createState() => HomeScreenState();
@@ -66,6 +73,9 @@ class HomeScreen extends StatefulWidget {
 class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   final GeofenceService _geofenceService = GeofenceService();
   final SmsAlertService _smsAlertService = SmsAlertService();
+
+  double? _homeLat;
+  double? _homeLng;
 
   int selectedTab = 0;
   bool tripActive = false;
@@ -221,6 +231,8 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    _homeLat = widget.initialHomeLat;
+    _homeLng = widget.initialHomeLng;
     WidgetsBinding.instance.addObserver(this);
     NotificationService.onActionReceived = _routeNotificationAction;
     if (!_isTestEnvironment) {
@@ -1399,6 +1411,14 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 sosWidgetKey: _sosWidgetKey,
                 isWalkthroughActive: showWalkthrough,
                 walkthroughStep: walkthroughStep,
+                initialHomeLat: _homeLat,
+                initialHomeLng: _homeLng,
+                onHomeCoordinatesSaved: (lat, lng) {
+                  setState(() {
+                    _homeLat = lat;
+                    _homeLng = lng;
+                  });
+                },
                 onReplayWalkthrough: (stepIndex, endStepIndex, targetTab) {
                   setState(() {
                     selectedTab = targetTab;

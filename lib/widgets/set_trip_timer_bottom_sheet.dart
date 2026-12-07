@@ -63,6 +63,8 @@ class _TripSchedulerSheetState extends State<TripSchedulerSheet> {
   bool _startTriggered = false;
 
   bool _isLoading = true;
+  bool _isHomeSet = true;
+  bool _showHomeUnsetWarning = false;
 
   @override
   void initState() {
@@ -70,6 +72,7 @@ class _TripSchedulerSheetState extends State<TripSchedulerSheet> {
     if (widget.initialDestination != null) {
       selectedDestination = widget.initialDestination!;
     }
+    _checkHomeCoordinates();
     if (widget.initialDuration != null) {
       final totalMins = widget.initialDuration!.inMinutes;
       selectedMinutes = totalMins;
@@ -78,6 +81,19 @@ class _TripSchedulerSheetState extends State<TripSchedulerSheet> {
       _isLoading = false;
     } else {
       _loadDefaultDuration();
+    }
+  }
+
+  Future<void> _checkHomeCoordinates() async {
+    const storage = LocalStorageService();
+    final hasHome = await storage.hasSavedHomeCoordinates();
+    if (mounted) {
+      setState(() {
+        _isHomeSet = hasHome;
+        if (!hasHome && selectedDestination == 'Home') {
+          selectedDestination = 'Campus';
+        }
+      });
     }
   }
 
@@ -137,6 +153,101 @@ class _TripSchedulerSheetState extends State<TripSchedulerSheet> {
     _startTriggered = false;
   }
 
+  Widget _buildHomeChip() {
+    if (!_isHomeSet) {
+      return Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: () {
+            setState(() {
+              _showHomeUnsetWarning = true;
+            });
+          },
+          borderRadius: BorderRadius.circular(12),
+          child: Container(
+            height: 42,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: const Color(0xFFEEF1F5),
+              border: Border.all(color: const Color(0xFFE2E8F0), width: 1.0),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: const Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                AppIcon.small(
+                  AppIcons.homeOutline,
+                  size: 16,
+                  color: Color(0xFF94A3B8),
+                  semanticIcon: Icons.home_outlined,
+                ),
+                SizedBox(width: 5),
+                Text(
+                  'Home',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: Color(0xFF94A3B8),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    final isSelected = selectedDestination == 'Home';
+    return ChoiceChipWidget(
+      label: 'Home',
+      fullWidth: true,
+      selected: isSelected,
+      iconifyIcon: AppIcons.homeOutline,
+      icon: Icons.home_outlined,
+      onTap: () {
+        setState(() {
+          _showHomeUnsetWarning = false;
+          selectedDestination = 'Home';
+        });
+      },
+    );
+  }
+
+  Widget _buildCampusChip() {
+    final isSelected = selectedDestination == 'Campus';
+    return ChoiceChipWidget(
+      label: 'Campus',
+      fullWidth: true,
+      selected: isSelected,
+      iconifyIcon: AppIcons.school,
+      icon: Icons.school_outlined,
+      onTap: () {
+        setState(() {
+          _showHomeUnsetWarning = false;
+          selectedDestination = 'Campus';
+        });
+      },
+    );
+  }
+
+  Widget _buildOtherChip() {
+    final isOtherSelected =
+        selectedDestination != 'Home' && selectedDestination != 'Campus';
+    return ChoiceChipWidget(
+      label: 'Other',
+      fullWidth: true,
+      selected: isOtherSelected,
+      iconifyIcon: AppIcons.locationOutline,
+      icon: Icons.location_on_outlined,
+      onTap: () {
+        setState(() {
+          _showHomeUnsetWarning = false;
+        });
+        _openTransitNodesSheet();
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     if (_isLoading) {
@@ -163,50 +274,58 @@ class _TripSchedulerSheetState extends State<TripSchedulerSheet> {
             const SizedBox(height: 12),
             Row(
               key: widget.destinationRowKey,
-              children: List.generate(3, (index) {
-                final isOtherSelected =
-                    selectedDestination != 'Home' &&
-                    selectedDestination != 'Campus';
-                final label = index == 0
-                    ? 'Home'
-                    : index == 1
-                    ? 'Campus'
-                    : 'Other';
-                final isSelected = index == 0
-                    ? selectedDestination == 'Home'
-                    : index == 1
-                    ? selectedDestination == 'Campus'
-                    : isOtherSelected;
-
-                return Expanded(
+              children: [
+                Expanded(
                   child: Padding(
-                    padding: EdgeInsets.only(right: index == 2 ? 0 : 6),
-                    child: ChoiceChipWidget(
-                      label: label,
-                      fullWidth: true,
-                      selected: isSelected,
-                      iconifyIcon: index == 0
-                          ? AppIcons.homeOutline
-                          : index == 1
-                          ? AppIcons.school
-                          : AppIcons.locationOutline,
-                      icon: index == 0
-                          ? Icons.home_outlined
-                          : index == 1
-                          ? Icons.school_outlined
-                          : Icons.location_on_outlined,
-                      onTap: () {
-                        if (index == 2) {
-                          _openTransitNodesSheet();
-                        } else {
-                          setState(() => selectedDestination = label);
-                        }
-                      },
-                    ),
+                    padding: const EdgeInsets.only(right: 6),
+                    child: _buildHomeChip(),
                   ),
-                );
-              }),
+                ),
+                Expanded(
+                  child: Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: _buildCampusChip(),
+                  ),
+                ),
+                Expanded(
+                  child: _buildOtherChip(),
+                ),
+              ],
             ),
+            if (_showHomeUnsetWarning) ...[
+              const SizedBox(height: 10),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFFEF9C3),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: const Color(0xFFFDE047), width: 1.2),
+                ),
+                child: const Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Icon(
+                      Icons.warning_amber_rounded,
+                      color: Color(0xFF854D0E),
+                      size: 18,
+                    ),
+                    SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        "You haven't set coordinates for your Home Location yet. Please go to Settings to set your home coordinates.",
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          height: 1.35,
+                          fontWeight: FontWeight.w600,
+                          color: Color(0xFF854D0E),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
             const SizedBox(height: 8),
             Row(
               children: [
