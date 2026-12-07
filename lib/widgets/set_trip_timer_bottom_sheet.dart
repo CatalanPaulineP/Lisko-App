@@ -271,6 +271,12 @@ class _TripSchedulerSheetState extends State<TripSchedulerSheet> {
                     ? selectedDestination == 'Campus'
                     : isOtherSelected;
 
+                final isBlocked = index == 0
+                    ? _isAtHome
+                    : index == 1
+                    ? _isAtCampus
+                    : false;
+
                 return Expanded(
                   child: Padding(
                     padding: EdgeInsets.only(right: index == 2 ? 0 : 6),
@@ -278,11 +284,7 @@ class _TripSchedulerSheetState extends State<TripSchedulerSheet> {
                       label: label,
                       fullWidth: true,
                       selected: isSelected,
-                      enabled: index == 0
-                          ? !_isAtHome
-                          : index == 1
-                          ? !_isAtCampus
-                          : true,
+                      enabled: !isBlocked,
                       iconifyIcon: index == 0
                           ? AppIcons.homeOutline
                           : index == 1
@@ -309,26 +311,30 @@ class _TripSchedulerSheetState extends State<TripSchedulerSheet> {
             if (_isAtHome || _isAtCampus)
               Padding(
                 padding: const EdgeInsets.only(bottom: 12),
-                child: Row(
-                  children: [
-                    const Icon(Icons.info_outline_rounded,
-                        size: 14, color: AppColors.body),
-                    const SizedBox(width: 4),
-                    Expanded(
-                      child: Text(
-                        _isAtHome && _isAtCampus
-                            ? 'You are already at Home and Campus'
-                            : _isAtHome
-                                ? 'You are already at Home'
-                                : 'You are already at Campus',
-                        style: const TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w500,
-                          color: AppColors.body,
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: Colors.green.shade50,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                      color: Colors.green.shade700.withValues(alpha: 0.2),
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          'You are already in your destination. Please choose another destination.',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: Colors.green.shade800,
+                          ),
                         ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             Row(
