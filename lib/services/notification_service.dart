@@ -19,13 +19,16 @@
 //       → LaunchGate reads & dispatches on next app boot
 // ==============================================================================
 
-import 'dart:ui';
 import 'dart:isolate';
 import 'dart:typed_data';
+import 'dart:ui';
 import 'package:flutter/widgets.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_background_service/flutter_background_service.dart';
+import 'package:timezone/data/latest_all.dart' as tz;
+import 'package:timezone/timezone.dart' as tz;
+import 'cor_parser_service.dart';
 import 'local_storage_service.dart';
 
 // ---------------------------------------------------------------------------
@@ -34,6 +37,9 @@ import 'local_storage_service.dart';
 const String kNotifActionSafe = 'safe_id';
 const String kNotifActionExtend = 'delay_id';
 const String kNotifActionSos = 'sos_id';
+const String kNotifActionStartCommute = 'start_commute_id';
+const String kNotifActionNoClass = 'no_class_id';
+const String kNotifActionSetupTrip = 'setup_trip_id';
 
 // ---------------------------------------------------------------------------
 // Background notification response handler (app fully terminated or in background).
@@ -42,7 +48,15 @@ const String kNotifActionSos = 'sos_id';
 void notificationBackgroundResponseHandler(
   NotificationResponse response,
 ) async {
-  final actionId = response.actionId ?? response.payload ?? '';
+  String actionId = response.actionId ?? response.payload ?? '';
+
+  // If Start Commute button was pressed, prefer the destination-aware payload (commute:Campus/Home)
+  if (response.actionId == kNotifActionStartCommute &&
+      response.payload != null &&
+      response.payload!.startsWith('commute:')) {
+    actionId = response.payload!;
+  }
+
   if (actionId.isEmpty) return;
   debugPrint('[NotificationService-BG] Action tapped: "$actionId"');
 
@@ -75,6 +89,7 @@ void notificationBackgroundResponseHandler(
 class NotificationService {
   static final NotificationService _instance = NotificationService._internal();
   factory NotificationService() => _instance;
+  static NotificationService get instance => _instance;
   NotificationService._internal();
 
   final FlutterLocalNotificationsPlugin _flutterLocalNotificationsPlugin =
@@ -92,7 +107,15 @@ class NotificationService {
 
   /// Internal response router: called for foreground and background-resumed taps.
   static void _handleNotificationResponse(NotificationResponse response) async {
-    final actionId = response.actionId ?? response.payload ?? '';
+    String actionId = response.actionId ?? response.payload ?? '';
+
+    // If Start Commute button was pressed, prefer the destination-aware payload (commute:Campus/Home)
+    if (response.actionId == kNotifActionStartCommute &&
+        response.payload != null &&
+        response.payload!.startsWith('commute:')) {
+      actionId = response.payload!;
+    }
+
     debugPrint(
       '[NotificationService] Response received - actionId: "$actionId"',
     );
@@ -115,6 +138,7 @@ class NotificationService {
   // ---------------------------------------------------------------------------
 
   Future<void> initialize() async {
+    tz.initializeTimeZones();
     // Setup IsolateNameServer port to listen to the background isolate
     _receivePort ??= ReceivePort();
     IsolateNameServer.removePortNameMapping('lisko_notif_port');
@@ -141,6 +165,19 @@ class NotificationService {
       onDidReceiveBackgroundNotificationResponse:
           notificationBackgroundResponseHandler,
     );
+
+    // Foreground service channel
+    const AndroidNotificationChannel foregroundChannel = AndroidNotificationChannel(
+      'lisko_foreground',
+      'LisKo Background Service',
+      description: 'Lisko background monitoring service',
+      importance: Importance.low,
+    );
+    await _flutterLocalNotificationsPlugin
+        .resolvePlatformSpecificImplementation<
+          AndroidFlutterLocalNotificationsPlugin
+        >()
+        ?.createNotificationChannel(foregroundChannel);
 
     // Low-priority persistent channel for active trip countdown bar.
     const AndroidNotificationChannel tripChannel = AndroidNotificationChannel(
@@ -195,6 +232,8 @@ class NotificationService {
   Future<void> initializeForBackgroundService() async {
     if (_isTestEnvironment) return;
 
+    tz.initializeTimeZones();
+
     const AndroidInitializationSettings initializationSettingsAndroid =
         AndroidInitializationSettings('@mipmap/ic_launcher');
     const InitializationSettings initializationSettings =
@@ -203,6 +242,19 @@ class NotificationService {
     await _flutterLocalNotificationsPlugin.initialize(
       settings: initializationSettings,
     );
+
+    // Foreground service channel
+    const AndroidNotificationChannel foregroundChannel = AndroidNotificationChannel(
+      'lisko_foreground',
+      'LisKo Background Service',
+      description: 'Lisko background monitoring service',
+      importance: Importance.low,
+    );
+    await _flutterLocalNotificationsPlugin
+        .resolvePlatformSpecificImplementation<
+          AndroidFlutterLocalNotificationsPlugin
+        >()
+        ?.createNotificationChannel(foregroundChannel);
 
     // Low-priority persistent channel for active trip countdown bar.
     const AndroidNotificationChannel tripChannel = AndroidNotificationChannel(
@@ -302,18 +354,24 @@ class NotificationService {
       enableVibration: false,
       playSound: playSound,
       styleInformation: BigTextStyleInformation(
-        'Estimated travel time to $destination has ended.',
+        'Estimated travel time to $destination has ended. Please confirm your safety.',
       ),
       actions: const <AndroidNotificationAction>[
         AndroidNotificationAction(
+          kNotifActionSafe,
+          "I'm Safe",
+          showsUserInterface: false,
+          cancelNotification: true,
+        ),
+        AndroidNotificationAction(
           kNotifActionExtend,
-          '+15 mins',
+          '+10 mins',
           showsUserInterface: false,
           cancelNotification: true,
         ),
         AndroidNotificationAction(
           kNotifActionSos,
-          'Need Help',
+          'Send SOS',
           showsUserInterface: false,
           cancelNotification: true,
         ),
@@ -321,7 +379,7 @@ class NotificationService {
     );
     await _flutterLocalNotificationsPlugin.show(
       id: 999,
-      title: "LisKo Travel Reminder",
+      title: "OVERDUE ALERT",
       body: 'Estimated travel time to $destination has ended.',
       notificationDetails: NotificationDetails(android: details),
     );
@@ -471,5 +529,212 @@ class NotificationService {
       body: 'This is a simple high-priority notification test.',
       notificationDetails: NotificationDetails(android: details),
     );
+  }
+
+  Future<void> showCommuteSuggestion({
+    required String title,
+    required String body,
+    required String payload,
+    String actionLabel = 'Start Commute Now',
+    String actionId = kNotifActionStartCommute,
+  }) async {
+    if (_isTestEnvironment) return;
+
+    final AndroidNotificationDetails androidDetails = AndroidNotificationDetails(
+      'lisko_commute_reminders',
+      'Commute Reminders',
+      channelDescription: 'Reminders to start a trip based on your class schedule',
+      importance: Importance.high,
+      priority: Priority.high,
+      actions: [
+        AndroidNotificationAction(
+          actionId,
+          actionLabel,
+          showsUserInterface: true,
+        ),
+        AndroidNotificationAction(
+          kNotifActionNoClass,
+          'No Class Today',
+          showsUserInterface: false,
+          cancelNotification: true,
+        ),
+      ],
+    );
+
+    await _flutterLocalNotificationsPlugin.show(
+      id: 3000, // Reuse same ID for suggestions to avoid spamming
+      title: title,
+      body: body,
+      notificationDetails: NotificationDetails(android: androidDetails),
+      payload: payload,
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Zoned Schedule Commute Reminders
+  // ---------------------------------------------------------------------------
+
+  Future<void> scheduleCommuteNotifications(List<DailySchedule> schedule) async {
+    if (_isTestEnvironment) return;
+
+    // Clear existing commute schedules
+    // ids 2000-2007: morning
+    // ids 2008-2015: evening
+    // ids 2016-2023: reminder
+    for (int i = 0; i < 24; i++) {
+      await _flutterLocalNotificationsPlugin.cancel(id: 2000 + i);
+    }
+
+    for (var daySchedule in schedule) {
+      if (daySchedule.isOffDay ||
+          daySchedule.startTime == null ||
+          daySchedule.endTime == null) {
+        continue;
+      }
+
+      final dayOfWeek = _getDayOfWeek(daySchedule.day);
+      if (dayOfWeek == null) {
+        continue;
+      }
+
+      // 1. Morning Commute Suggestion (60 mins before first class)
+      final morningTime = _getTime(daySchedule.startTime!).subtract(
+        const Duration(minutes: 60),
+      );
+      await _scheduleZoned(
+        id: 2000 + dayOfWeek,
+        title: 'Morning Commute',
+        body: 'Your first class starts at ${daySchedule.startTime}. Start your trip now?',
+        day: dayOfWeek,
+        time: morningTime,
+        payload: 'commute:Campus',
+      );
+
+      // 2. Evening Commute Suggestion (15 mins after last class)
+      final eveningTime = _getTime(daySchedule.endTime!).add(
+        const Duration(minutes: 15),
+      );
+      await _scheduleZoned(
+        id: 2008 + dayOfWeek,
+        title: 'Going Home?',
+        body: 'Your classes have ended. Start your trip home?',
+        day: dayOfWeek,
+        time: eveningTime,
+        payload: 'commute:Home',
+      );
+
+      // 3. Class Starting Soon / Active Class Reminder
+      final classTime = _getTime(daySchedule.startTime!);
+      await _scheduleZoned(
+        id: 2016 + dayOfWeek,
+        title: 'Class Started',
+        body: 'Your ${daySchedule.day} class window (${daySchedule.startTime} - ${daySchedule.endTime}) is now active.',
+        day: dayOfWeek,
+        time: classTime,
+        payload: 'class_reminder',
+        actionLabel: 'Setup Trip',
+        actionId: kNotifActionSetupTrip,
+      );
+    }
+  }
+
+  Future<void> _scheduleZoned({
+    required int id,
+    required String title,
+    required String body,
+    required int day,
+    required DateTime time,
+    required String payload,
+    String actionLabel = 'Start Commute Now',
+    String actionId = kNotifActionStartCommute,
+  }) async {
+    final AndroidNotificationDetails androidDetails = AndroidNotificationDetails(
+      'lisko_commute_reminders',
+      'Commute Reminders',
+      channelDescription: 'Reminders to start a trip based on your class schedule',
+      importance: Importance.high,
+      priority: Priority.high,
+      actions: [
+        AndroidNotificationAction(
+          actionId,
+          actionLabel,
+          showsUserInterface: true,
+        ),
+        AndroidNotificationAction(
+          kNotifActionNoClass,
+          'No Class Today',
+          showsUserInterface: false,
+          cancelNotification: true,
+        ),
+      ],
+    );
+
+    await _flutterLocalNotificationsPlugin.zonedSchedule(
+      id: id,
+      title: title,
+      body: body,
+      scheduledDate: _nextInstanceOfDayTime(day, time),
+      notificationDetails: NotificationDetails(android: androidDetails),
+      androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
+      matchDateTimeComponents: DateTimeComponents.dayOfWeekAndTime,
+      payload: payload,
+    );
+  }
+
+  tz.TZDateTime _nextInstanceOfDayTime(int day, DateTime time) {
+    tz.TZDateTime scheduledDate = _nextInstanceOfTime(time);
+    while (scheduledDate.weekday != day) {
+      scheduledDate = scheduledDate.add(const Duration(days: 1));
+    }
+
+    // Ensure we never fire immediately if the calculated time is now or in the past
+    final now = tz.TZDateTime.now(tz.local);
+    if (!scheduledDate.isAfter(now)) {
+      scheduledDate = scheduledDate.add(const Duration(days: 7));
+    }
+
+    return scheduledDate;
+  }
+
+  tz.TZDateTime _nextInstanceOfTime(DateTime time) {
+    final tz.TZDateTime now = tz.TZDateTime.now(tz.local);
+    tz.TZDateTime scheduledDate = tz.TZDateTime(
+      tz.local,
+      now.year,
+      now.month,
+      now.day,
+      time.hour,
+      time.minute,
+    );
+    if (scheduledDate.isBefore(now)) {
+      scheduledDate = scheduledDate.add(const Duration(days: 1));
+    }
+    return scheduledDate;
+  }
+
+  DateTime _getTime(String h24) {
+    final parts = h24.split(':');
+    return DateTime(2024, 1, 1, int.parse(parts[0]), int.parse(parts[1]));
+  }
+
+  int? _getDayOfWeek(String day) {
+    switch (day) {
+      case 'Mon':
+        return DateTime.monday;
+      case 'Tue':
+        return DateTime.tuesday;
+      case 'Wed':
+        return DateTime.wednesday;
+      case 'Thu':
+        return DateTime.thursday;
+      case 'Fri':
+        return DateTime.friday;
+      case 'Sat':
+        return DateTime.saturday;
+      case 'Sun':
+        return DateTime.sunday;
+      default:
+        return null;
+    }
   }
 }

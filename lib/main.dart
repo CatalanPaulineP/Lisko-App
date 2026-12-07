@@ -153,15 +153,15 @@ class _LaunchGateState extends State<_LaunchGate> {
     );
 
     try {
+      // Execute initializations. NotificationService must complete before BackgroundService
+      // to ensure the foreground notification channel is created.
       _updateStatus('Preparing safety services...');
+      await NotificationService().initialize();
+      debugPrint(
+        '[LisKo Startup] ${_startupStopwatch.elapsedMilliseconds}ms: NotificationService initialized',
+      );
 
-      // Execute all required initializations concurrently while SplashScreen is visible
       await Future.wait([
-        NotificationService().initialize().then((_) {
-          debugPrint(
-            '[LisKo Startup] ${_startupStopwatch.elapsedMilliseconds}ms: NotificationService initialized',
-          );
-        }),
         initializeBackgroundService().then((_) {
           debugPrint(
             '[LisKo Startup] ${_startupStopwatch.elapsedMilliseconds}ms: BackgroundService initialized',

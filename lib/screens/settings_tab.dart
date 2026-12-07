@@ -28,6 +28,7 @@ import '../services/permission_service.dart';
 import 'faq_screen.dart';
 import 'sos_widget_detail_screen.dart';
 import 'user_guide_screen.dart';
+import 'cor_schedule_screen.dart';
 import '../services/location_service.dart';
 import '../widgets/app_icon.dart';
 import '../widgets/legal_modals.dart';
@@ -73,6 +74,10 @@ class _SettingsTabState extends State<SettingsTab> with WidgetsBindingObserver {
   bool _hasSms = false;
   bool _hasLocation = false;
   bool _protectContactsEnabled = false;
+
+  bool _silentHoursEnabled = false;
+  String _silentHoursStart = '23:00';
+  String _silentHoursEnd = '07:00';
 
   @override
   void initState() {
@@ -124,6 +129,10 @@ class _SettingsTabState extends State<SettingsTab> with WidgetsBindingObserver {
     final alertMode = await _storage.readAlertMode();
     final defaultMins = await _storage.readDefaultTravelDuration();
     final protectContacts = await _storage.readProtectContactsEnabled();
+    final silentEnabled = await _storage.isSilentHoursEnabled();
+    final silentStart = await _storage.readSilentHoursStart();
+    final silentEnd = await _storage.readSilentHoursEnd();
+
     if (mounted) {
       setState(() {
         if (hasHome) {
@@ -136,6 +145,9 @@ class _SettingsTabState extends State<SettingsTab> with WidgetsBindingObserver {
         _alertMode = alertMode;
         _defaultDuration = '$defaultMins mins';
         _protectContactsEnabled = protectContacts;
+        _silentHoursEnabled = silentEnabled;
+        _silentHoursStart = silentStart;
+        _silentHoursEnd = silentEnd;
       });
     }
   }
@@ -451,6 +463,13 @@ class _SettingsTabState extends State<SettingsTab> with WidgetsBindingObserver {
     );
   }
 
+  void _openCorScheduleScreen() {
+    Navigator.push(
+      context,
+      MaterialPageRoute<void>(builder: (context) => const CorScheduleScreen()),
+    );
+  }
+
   void _openSosWidgetModal() {
     showModalBottomSheet<void>(
       context: context,
@@ -478,6 +497,52 @@ class _SettingsTabState extends State<SettingsTab> with WidgetsBindingObserver {
         },
       ),
     );
+  }
+
+  Future<void> _pickSilentTime(bool isStart) async {
+    final currentStr = isStart ? _silentHoursStart : _silentHoursEnd;
+    final parts = currentStr.split(':');
+    final initialTime = TimeOfDay(
+      hour: int.parse(parts[0]),
+      minute: int.parse(parts[1]),
+    );
+
+    final picked = await showTimePicker(
+      context: context,
+      initialTime: initialTime,
+      helpText: isStart ? 'SELECT SILENT START' : 'SELECT SILENT END',
+    );
+
+    if (picked != null && mounted) {
+      final formatted =
+          '${picked.hour.toString().padLeft(2, '0')}:${picked.minute.toString().padLeft(2, '0')}';
+      setState(() {
+        if (isStart) {
+          _silentHoursStart = formatted;
+        } else {
+          _silentHoursEnd = formatted;
+        }
+      });
+      if (isStart) {
+        await _storage.saveSilentHoursStart(formatted);
+      } else {
+        await _storage.saveSilentHoursEnd(formatted);
+      }
+    }
+  }
+
+  String _formatTo12h(String time24) {
+    try {
+      final parts = time24.split(':');
+      int h = int.parse(parts[0]);
+      final m = parts[1];
+      final suffix = h >= 12 ? 'PM' : 'AM';
+      if (h > 12) h -= 12;
+      if (h == 0) h = 12;
+      return '$h:$m $suffix';
+    } catch (_) {
+      return time24;
+    }
   }
 
   void _openPrivacyModal() {
@@ -710,6 +775,20 @@ class _SettingsTabState extends State<SettingsTab> with WidgetsBindingObserver {
                           thickness: 1,
                           color: AppColors.border,
                         ),
+                        _buildActionRow(
+                          iconStr: AppIcons.book,
+                          semanticIcon: Icons.event_note_rounded,
+                          iconBg: AppColors.canvas,
+                          iconColor: AppColors.body,
+                          title: 'Class Schedule (PUP COR)',
+                          subtitle: 'Sync offline schedule for safety windows',
+                          onTap: _openCorScheduleScreen,
+                        ),
+                        const Divider(
+                          height: 1,
+                          thickness: 1,
+                          color: AppColors.border,
+                        ),
                         _buildDropdownRow(
                           iconStr: AppIcons.schedule,
                           semanticIcon: Icons.timer_rounded,
@@ -785,6 +864,55 @@ class _SettingsTabState extends State<SettingsTab> with WidgetsBindingObserver {
                           subtitle: _alertMode,
                           onTap: _openExpiryAlertModeModal,
                         ),
+                        const Divider(
+                          height: 1,
+                          thickness: 1,
+                          color: AppColors.border,
+                        ),
+                        _buildSwitchRow(
+                          iconStr: AppIcons.schedule,
+                          semanticIcon: Icons.notifications_off_rounded,
+                          iconBg: AppColors.canvas,
+                          iconColor: AppColors.body,
+                          title: 'Silent Hours',
+                          subtitle:
+                              'Suppress commute suggestions during sleep or study periods.',
+                          value: _silentHoursEnabled,
+                          onChanged: (val) async {
+                            setState(() => _silentHoursEnabled = val);
+                            await _storage.setSilentHoursEnabled(val);
+                          },
+                        ),
+                        if (_silentHoursEnabled) ...[
+                          const Divider(
+                            height: 1,
+                            thickness: 1,
+                            color: AppColors.border,
+                          ),
+                          _buildActionRow(
+                            iconStr: AppIcons.schedule,
+                            semanticIcon: Icons.bedtime_rounded,
+                            iconBg: AppColors.canvas,
+                            iconColor: AppColors.body,
+                            title: 'Silent Start',
+                            subtitle: _formatTo12h(_silentHoursStart),
+                            onTap: () => _pickSilentTime(true),
+                          ),
+                          const Divider(
+                            height: 1,
+                            thickness: 1,
+                            color: AppColors.border,
+                          ),
+                          _buildActionRow(
+                            iconStr: AppIcons.schedule,
+                            semanticIcon: Icons.wb_sunny_rounded,
+                            iconBg: AppColors.canvas,
+                            iconColor: AppColors.body,
+                            title: 'Silent End',
+                            subtitle: _formatTo12h(_silentHoursEnd),
+                            onTap: () => _pickSilentTime(false),
+                          ),
+                        ],
                         const Divider(
                           height: 1,
                           thickness: 1,

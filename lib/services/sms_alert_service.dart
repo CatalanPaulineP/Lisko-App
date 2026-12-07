@@ -298,7 +298,7 @@ class SmsAlertService {
           final result = await BackgroundSms.sendMessage(
             phoneNumber: cleanPhone,
             message: alertMessage,
-          );
+          ).timeout(const Duration(seconds: 10));
 
           developer.log('SmsAlertService: BackgroundSms result: $result');
 
@@ -306,12 +306,15 @@ class SmsAlertService {
             developer.log('SmsAlertService: SMS successfully handed to Android for ${contact.name} ($cleanPhone).');
             dispatchedTo.add('${contact.name} ($cleanPhone)');
           } else {
-            developer.log('SmsAlertService: SMS send failed. Status: $result');
+            developer.log('SmsAlertService: SMS send failed. Status: $result. Adding to retry queue.');
+            await _addToRetryQueue(cleanPhone, alertMessage, contact.name);
           }
         } on PlatformException catch (e) {
-          developer.log('SmsAlertService: PlatformException (Native Error) while sending SMS to ${contact.name}: ${e.message} (Code: ${e.code}, Details: ${e.details})');
+          developer.log('SmsAlertService: PlatformException (Native Error) while sending SMS to ${contact.name}: ${e.message}. Adding to retry queue.');
+          await _addToRetryQueue(cleanPhone, alertMessage, contact.name);
         } catch (e) {
-          developer.log('SmsAlertService: Exception while sending SMS to ${contact.name}: $e');
+          developer.log('SmsAlertService: Exception while sending SMS to ${contact.name}: $e. Adding to retry queue.');
+          await _addToRetryQueue(cleanPhone, alertMessage, contact.name);
         }
       } else {
         dispatchedTo.add('${contact.name} ($cleanPhone)');
@@ -319,6 +322,73 @@ class SmsAlertService {
     }
 
     return dispatchedTo;
+  }
+
+  Future<void> _addToRetryQueue(String phone, String message, String name) async {
+    try {
+      final queue = await _storage.readPendingSmsQueue();
+      // Avoid duplicate pending messages for the same phone/content
+      final alreadyExists = queue.any((item) => item['phone'] == phone && item['message'] == message);
+      if (alreadyExists) return;
+
+      queue.add({
+        'phone': phone,
+        'message': message,
+        'name': name,
+        'attempts': 0,
+        'lastAttemptAt': DateTime.now().millisecondsSinceEpoch,
+      });
+      await _storage.savePendingSmsQueue(queue);
+      developer.log('SmsAlertService: Added message for $name to retry queue.');
+    } catch (e) {
+      developer.log('SmsAlertService: Failed to add to retry queue: $e');
+    }
+  }
+
+  Future<void> processRetryQueue() async {
+    if (_isTestEnvironment) return;
+    
+    final queue = await _storage.readPendingSmsQueue();
+    if (queue.isEmpty) return;
+
+    developer.log('SmsAlertService: Processing retry queue with ${queue.length} items.');
+    final List<Map<String, dynamic>> remainingQueue = [];
+
+    for (final item in queue) {
+      final phone = item['phone'] as String;
+      final message = item['message'] as String;
+      final name = item['name'] as String;
+      final attempts = (item['attempts'] as int) + 1;
+
+      if (attempts > 5) {
+        developer.log('SmsAlertService: Max retries (5) reached for $name. Dropping message.');
+        continue;
+      }
+
+      try {
+        developer.log('SmsAlertService: Retry attempt $attempts for $name ($phone)...');
+        final result = await BackgroundSms.sendMessage(
+          phoneNumber: phone,
+          message: message,
+        ).timeout(const Duration(seconds: 10));
+
+        if (result == SmsStatus.sent) {
+          developer.log('SmsAlertService: Retry successful for $name.');
+        } else {
+          developer.log('SmsAlertService: Retry failed for $name. Status: $result.');
+          item['attempts'] = attempts;
+          item['lastAttemptAt'] = DateTime.now().millisecondsSinceEpoch;
+          remainingQueue.add(item);
+        }
+      } catch (e) {
+        developer.log('SmsAlertService: Retry exception for $name: $e');
+        item['attempts'] = attempts;
+        item['lastAttemptAt'] = DateTime.now().millisecondsSinceEpoch;
+        remainingQueue.add(item);
+      }
+    }
+
+    await _storage.savePendingSmsQueue(remainingQueue);
   }
 
   /// Dispatches a safe-arrival confirmation SMS ONLY to the Primary Emergency Contact (contacts[0]).

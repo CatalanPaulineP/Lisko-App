@@ -29,6 +29,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
+import '../services/cor_parser_service.dart';
 import 'times_up_screen.dart';
 import 'package:geolocator/geolocator.dart';
 
@@ -435,6 +436,14 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void _routeNotificationAction(String actionId) {
     if (!mounted) return;
     debugPrint('[HomeScreenState] Routing notification action: "$actionId"');
+
+    // Handle destination-aware commute actions (e.g., commute:Campus)
+    if (actionId.startsWith('commute:')) {
+      final dest = actionId.split(':')[1];
+      _handleStartCommuteAction(overrideDestination: dest);
+      return;
+    }
+
     switch (actionId) {
       case kNotifActionSafe:
         handleSafeAction();
@@ -445,10 +454,64 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       case kNotifActionSos:
         handleSosAction();
         break;
+      case kNotifActionStartCommute:
+        _handleStartCommuteAction();
+        break;
+      case kNotifActionSetupTrip:
+        _openTripScheduler();
+        break;
+      case kNotifActionNoClass:
+        // Already handled by notification dismissal logic in NotificationService
+        break;
       default:
         debugPrint(
           '[HomeScreenState] Unknown notification actionId: "$actionId"',
         );
+    }
+  }
+
+  void _handleStartCommuteAction({String? overrideDestination}) async {
+    const storage = LocalStorageService();
+    final defaultMins = await storage.readDefaultTravelDuration();
+
+    if (overrideDestination != null) {
+      setState(() {
+        tripStaged = true;
+        stagedDestination = overrideDestination;
+        stagedDuration = Duration(minutes: defaultMins);
+        selectedTab = 0;
+      });
+      return;
+    }
+
+    final schedule = await storage.readCorSchedule();
+
+    final today = CorParserService.getTodayDay();
+    final todaySchedule = (schedule ?? []).firstWhere(
+      (s) => s.day == today,
+      orElse: () => DailySchedule(day: today, isOffDay: true),
+    );
+
+    final suggestion = todaySchedule.getSuggestedCommute();
+    if (suggestion != null) {
+      final dest = suggestion['destination'] as String;
+      // Requirement: apply the default travel duration from Settings
+      final duration = Duration(minutes: defaultMins);
+
+      setState(() {
+        tripStaged = true;
+        stagedDestination = dest;
+        stagedDuration = duration;
+        selectedTab = 0;
+      });
+    } else {
+      // Default to campus if no suggestion but triggered
+      setState(() {
+        tripStaged = true;
+        stagedDestination = 'Campus';
+        stagedDuration = Duration(minutes: defaultMins);
+        selectedTab = 0;
+      });
     }
   }
 
@@ -543,6 +606,43 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Future<bool> _startTrip(String selectedDestination, Duration duration) async {
     final canStart = await PermissionService().checkTripRequirements(context);
     if (canStart) {
+      // Check schedule window
+      final schedule = await const LocalStorageService().readCorSchedule();
+      if (schedule != null && mounted) {
+        final today = CorParserService.getTodayDay();
+        final todaySched = schedule.firstWhere(
+          (s) => s.day == today,
+          orElse: () => DailySchedule(day: today, isOffDay: true),
+        );
+
+        if (!todaySched.isOffDay && !todaySched.isWithinWindow()) {
+          final proceed = await showDialog<bool>(
+                context: context,
+                builder: (ctx) => AlertDialog(
+                  title: const Text('Outside Safety Window'),
+                  content: Text(
+                    'Your schedule for today is ${todaySched.startTime} to ${todaySched.endTime}. '
+                    'Starting a trip now is outside your typical safety buffer. Do you want to proceed?',
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(ctx, false),
+                      child: const Text('CANCEL'),
+                    ),
+                    TextButton(
+                      onPressed: () => Navigator.pop(ctx, true),
+                      style: TextButton.styleFrom(foregroundColor: AppColors.primary),
+                      child: const Text('PROCEED'),
+                    ),
+                  ],
+                ),
+              ) ??
+              false;
+
+          if (!proceed) return false;
+        }
+      }
+
       _executeStartTrip(selectedDestination, duration);
     }
     return canStart;

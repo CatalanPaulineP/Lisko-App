@@ -24,6 +24,8 @@ import 'package:google_fonts/google_fonts.dart';
 
 import '../constants/app_colors.dart';
 import '../constants/app_icons.dart';
+import '../screens/cor_schedule_screen.dart';
+import '../services/cor_parser_service.dart';
 import '../services/geofence_service.dart';
 import '../services/local_storage_service.dart';
 import 'action_buttons.dart';
@@ -60,9 +62,12 @@ class _TripSchedulerSheetState extends State<TripSchedulerSheet> {
   int selectedMinutes = 45;
   int hours = 0;
   int minutes = 45;
+  int _defaultTravelDuration = 45;
   bool _startTriggered = false;
 
   bool _isLoading = true;
+  DailySchedule? _todaySchedule;
+  Map<String, dynamic>? _suggestedTrip;
 
   @override
   void initState() {
@@ -75,22 +80,63 @@ class _TripSchedulerSheetState extends State<TripSchedulerSheet> {
       selectedMinutes = totalMins;
       hours = totalMins ~/ 60;
       minutes = totalMins % 60;
-      _isLoading = false;
+      _loadScheduleOnly();
     } else {
-      _loadDefaultDuration();
+      _loadInitialData();
     }
   }
 
-  Future<void> _loadDefaultDuration() async {
+  Future<void> _loadScheduleOnly() async {
     const storage = LocalStorageService();
     final defaultMins = await storage.readDefaultTravelDuration();
+    final schedule = await storage.readCorSchedule();
+    if (schedule != null) {
+      final today = CorParserService.getTodayDay();
+      _todaySchedule = schedule.firstWhere((s) => s.day == today, orElse: () => DailySchedule(day: today, isOffDay: true));
+      _suggestedTrip = _todaySchedule?.getSuggestedCommute();
+    }
     if (mounted) {
       setState(() {
+        _defaultTravelDuration = defaultMins;
+        _isLoading = false;
+      });
+    }
+  }
+
+  Future<void> _loadInitialData() async {
+    const storage = LocalStorageService();
+    final defaultMins = await storage.readDefaultTravelDuration();
+    final schedule = await storage.readCorSchedule();
+    
+    if (schedule != null) {
+      final today = CorParserService.getTodayDay();
+      _todaySchedule = schedule.firstWhere((s) => s.day == today, orElse: () => DailySchedule(day: today, isOffDay: true));
+      _suggestedTrip = _todaySchedule?.getSuggestedCommute();
+    }
+
+    if (mounted) {
+      setState(() {
+        _defaultTravelDuration = defaultMins;
         selectedMinutes = defaultMins;
         hours = defaultMins ~/ 60;
         minutes = defaultMins % 60;
         _isLoading = false;
       });
+    }
+  }
+
+  String _to12h(String? time24) {
+    if (time24 == null) return '--:--';
+    try {
+      final parts = time24.split(':');
+      int h = int.parse(parts[0]);
+      final m = parts[1];
+      final suffix = h >= 12 ? 'PM' : 'AM';
+      if (h > 12) h -= 12;
+      if (h == 0) h = 12;
+      return '$h:$m $suffix';
+    } catch (_) {
+      return time24;
     }
   }
 
@@ -122,7 +168,7 @@ class _TripSchedulerSheetState extends State<TripSchedulerSheet> {
     });
   }
 
-  void _handleStartTrip() async {
+  void _handleStartTripAction() async {
     if (_startTriggered) return;
     _startTriggered = true;
 
@@ -136,6 +182,114 @@ class _TripSchedulerSheetState extends State<TripSchedulerSheet> {
     }
     _startTriggered = false;
   }
+
+  Widget _buildScheduleBanner() {
+    if (_todaySchedule == null) {
+      return const SizedBox.shrink();
+    }
+
+    if (_todaySchedule!.isOffDay) {
+      return Container(
+        margin: const EdgeInsets.only(bottom: 16),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: AppColors.primaryContainer.withValues(alpha: 0.3),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: AppColors.primary.withValues(alpha: 0.05),
+          ),
+        ),
+        child: const Row(
+          children: [
+            AppIcon.small(AppIcons.infoOutline, color: AppColors.body),
+            SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                'No classes scheduled today',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: AppColors.body,
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    final now = DateTime.now();
+    final startParts = _todaySchedule!.startTime?.split(':');
+    final endParts = _todaySchedule!.endTime?.split(':');
+
+    if (startParts == null || endParts == null) return const SizedBox.shrink();
+
+    final classStart = DateTime(
+      now.year,
+      now.month,
+      now.day,
+      int.parse(startParts[0]),
+      int.parse(startParts[1]),
+    );
+    final classEnd = DateTime(
+      now.year,
+      now.month,
+      now.day,
+      int.parse(endParts[0]),
+      int.parse(endParts[1]),
+    );
+
+    // 1-hour post-class buffer still determines "isActive" styling
+    final windowEnd = classEnd.add(const Duration(hours: 1));
+
+    String message;
+    bool isActive = false;
+    bool isDone = false;
+
+    if (now.isBefore(classStart)) {
+      message = 'Next class: ${_to12h(_todaySchedule!.startTime)} – ${_to12h(_todaySchedule!.endTime)}';
+    } else if (now.isBefore(windowEnd)) {
+      message = 'Class hours today: ${_to12h(_todaySchedule!.startTime)} – ${_to12h(_todaySchedule!.endTime)}';
+      isActive = true;
+    } else {
+      message = 'Classes are done for today';
+      isDone = true;
+    }
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 16),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: isActive 
+            ? AppColors.successContainer 
+            : (isDone ? AppColors.border.withValues(alpha: 0.2) : AppColors.primaryContainer.withValues(alpha: 0.5)),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: isActive ? AppColors.success.withValues(alpha: 0.1) : AppColors.primary.withValues(alpha: 0.1),
+        ),
+      ),
+      child: Row(
+        children: [
+          AppIcon.small(
+            isActive ? AppIcons.checkCircle : AppIcons.infoOutline,
+            color: isActive ? AppColors.success : AppColors.body,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              message,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+                color: isActive ? AppColors.success : AppColors.body,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
 
   @override
   Widget build(BuildContext context) {
@@ -156,6 +310,19 @@ class _TripSchedulerSheetState extends State<TripSchedulerSheet> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            if (_suggestedTrip != null)
+              _SuggestedTripCard(
+                title: _suggestedTrip!['type'],
+                destination: _suggestedTrip!['destination'],
+                reason: _suggestedTrip!['reason'],
+                onApply: () {
+                  setState(() {
+                    selectedDestination = _suggestedTrip!['destination'];
+                    _choosePreset(_defaultTravelDuration);
+                  });
+                },
+              ),
+            _buildScheduleBanner(),
             const Text(
               'Where are you heading?',
               style: TextStyle(fontSize: 13, color: AppColors.body),
@@ -308,41 +475,132 @@ class _TripSchedulerSheetState extends State<TripSchedulerSheet> {
               ),
             ),
             const SizedBox(height: 10),
-            SizedBox(
-              width: double.infinity,
-              height: 48,
-              child: Container(
-                key: widget.saveButtonKey,
-                decoration: BoxDecoration(
-                  gradient: AppColors.primaryGradient,
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: ElevatedButton.icon(
-                  onPressed: _handleStartTrip,
-                  icon: const AppIcon.badge(
-                    AppIcons.navigation,
-                    color: Colors.white,
-                    semanticIcon: Icons.navigation_rounded,
-                  ),
-                  label: const Text('SAVE TRIP'),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: Colors.transparent,
-                    foregroundColor: Colors.white,
-                    shadowColor: Colors.transparent,
-                    elevation: 0,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    textStyle: const TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w800,
-                    ),
+            Center(
+              child: TextButton.icon(
+                onPressed: () {
+                  Navigator.pop(context);
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(builder: (ctx) => const CorScheduleScreen()),
+                  );
+                },
+                icon: const AppIcon.small(AppIcons.schedule, color: AppColors.body),
+                label: const Text(
+                  'Update Class Schedule',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.body,
+                    decoration: TextDecoration.underline,
                   ),
                 ),
               ),
             ),
+            const SizedBox(height: 16),
+            PrimaryButton(
+              key: widget.saveButtonKey,
+              label: widget.onSave != null ? 'SAVE CHANGES' : 'START TRIP',
+              onPressed: _handleStartTripAction,
+            ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+class _SuggestedTripCard extends StatelessWidget {
+  const _SuggestedTripCard({
+    required this.title,
+    required this.destination,
+    required this.reason,
+    required this.onApply,
+  });
+
+  final String title;
+  final String destination;
+  final String reason;
+  final VoidCallback onApply;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 16),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          colors: [
+            AppColors.primary.withValues(alpha: 0.05),
+            AppColors.primary.withValues(alpha: 0.1),
+          ],
+        ),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: AppColors.primary.withValues(alpha: 0.2)),
+      ),
+      child: Row(
+        children: [
+          Container(
+            padding: const EdgeInsets.all(10),
+            decoration: const BoxDecoration(
+              color: Colors.white,
+              shape: BoxShape.circle,
+            ),
+            child: const AppIcon.standard(
+              AppIcons.navigation,
+              color: AppColors.primary,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title.toUpperCase(),
+                  style: const TextStyle(
+                    fontSize: 10,
+                    fontWeight: FontWeight.w800,
+                    color: AppColors.primary,
+                    letterSpacing: 1,
+                  ),
+                ),
+                Text(
+                  'To $destination?',
+                  style: const TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w800,
+                    color: AppColors.header,
+                  ),
+                ),
+                Text(
+                  reason,
+                  style: const TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w500,
+                    color: AppColors.body,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          ElevatedButton(
+            onPressed: onApply,
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppColors.primary,
+              foregroundColor: Colors.white,
+              elevation: 0,
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(20),
+              ),
+              textStyle: const TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+            child: const Text('APPLY'),
+          ),
+        ],
       ),
     );
   }
@@ -1021,4 +1279,3 @@ class _TransitNodeCard extends StatelessWidget {
     );
   }
 }
-

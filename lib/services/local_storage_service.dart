@@ -25,6 +25,7 @@ import 'dart:math';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../widgets/action_buttons.dart';
+import 'cor_parser_service.dart';
 
 /// Service for persistent key-value storage with graceful error recovery.
 ///
@@ -102,6 +103,33 @@ class LocalStorageService {
     } catch (e, st) {
       developer.log('Failed to save trip history', error: e, stackTrace: st);
       return false;
+    }
+  }
+
+  static const _corScheduleKey = 'cor_schedule_json';
+
+  Future<List<DailySchedule>?> readCorSchedule() async {
+    try {
+      final preferences = await SharedPreferences.getInstance();
+      final raw = preferences.getString(_corScheduleKey);
+      if (raw == null || raw.isEmpty) return null;
+      final decoded = jsonDecode(raw) as List<dynamic>;
+      return decoded
+          .map((item) => DailySchedule.fromJson(item as Map<String, dynamic>))
+          .toList();
+    } catch (e) {
+      developer.log('Failed to read COR schedule', error: e);
+      return null;
+    }
+  }
+
+  Future<void> saveCorSchedule(List<DailySchedule> schedule) async {
+    try {
+      final preferences = await SharedPreferences.getInstance();
+      final encoded = jsonEncode(schedule.map((s) => s.toJson()).toList());
+      await preferences.setString(_corScheduleKey, encoded);
+    } catch (e) {
+      developer.log('Failed to save COR schedule', error: e);
     }
   }
 
@@ -206,12 +234,124 @@ class LocalStorageService {
   }
 
   static const _pendingActionKey = 'pending_notification_action';
+  static const _pendingSmsKey = 'pending_sms_queue_json';
+  static const _lastTriggeredSuggestionKeyPrefix = 'last_triggered_suggestion_';
+  static const _silentHoursStartKey = 'silent_hours_start';
+  static const _silentHoursEndKey = 'silent_hours_end';
+  static const _silentHoursEnabledKey = 'silent_hours_enabled';
+
+  /// Clears all proactive suggestion trigger locks.
+  /// Used when the user updates their schedule to ensure changes are picked up immediately.
+  Future<void> clearSuggestionLocks() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final keys = prefs.getKeys().where((k) => k.startsWith(_lastTriggeredSuggestionKeyPrefix)).toList();
+      for (final key in keys) {
+        await prefs.remove(key);
+      }
+      developer.log('LocalStorageService: Cleared all suggestion trigger locks.');
+    } catch (e) {
+      developer.log('LocalStorageService: Failed to clear suggestion locks', error: e);
+    }
+  }
+
+  Future<bool> wasSuggestionTriggeredToday(String slotId) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.reload();
+      final today = DateTime.now().toIso8601String().split('T')[0];
+      final key = '$_lastTriggeredSuggestionKeyPrefix$slotId';
+      return prefs.getString(key) == today;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> markSuggestionTriggeredToday(String slotId) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final today = DateTime.now().toIso8601String().split('T')[0];
+      final key = '$_lastTriggeredSuggestionKeyPrefix$slotId';
+      await prefs.setString(key, today);
+    } catch (_) {}
+  }
+
+  Future<bool> isSilentHoursEnabled() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return prefs.getBool(_silentHoursEnabledKey) ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> setSilentHoursEnabled(bool enabled) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_silentHoursEnabledKey, enabled);
+    } catch (_) {}
+  }
+
+  Future<String> readSilentHoursStart() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return prefs.getString(_silentHoursStartKey) ?? '23:00';
+    } catch (_) {
+      return '23:00';
+    }
+  }
+
+  Future<void> saveSilentHoursStart(String time) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_silentHoursStartKey, time);
+    } catch (_) {}
+  }
+
+  Future<String> readSilentHoursEnd() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return prefs.getString(_silentHoursEndKey) ?? '07:00';
+    } catch (_) {
+      return '07:00';
+    }
+  }
+
+  Future<void> saveSilentHoursEnd(String time) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_silentHoursEndKey, time);
+    } catch (_) {}
+  }
 
   Future<void> savePendingAction(String actionId) async {
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(_pendingActionKey, actionId);
     } catch (_) {}
+  }
+
+  Future<List<Map<String, dynamic>>> readPendingSmsQueue() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.reload();
+      final raw = prefs.getString(_pendingSmsKey);
+      if (raw == null || raw.isEmpty) return [];
+      final decoded = jsonDecode(raw) as List<dynamic>;
+      return decoded.map((item) => item as Map<String, dynamic>).toList();
+    } catch (e) {
+      developer.log('LocalStorageService: Failed to read pending SMS queue: $e');
+      return [];
+    }
+  }
+
+  Future<void> savePendingSmsQueue(List<Map<String, dynamic>> queue) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_pendingSmsKey, jsonEncode(queue));
+    } catch (e) {
+      developer.log('LocalStorageService: Failed to save pending SMS queue: $e');
+    }
   }
 
   /// Non-destructively reads the pending notification action without clearing it.
