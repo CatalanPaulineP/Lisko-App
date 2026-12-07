@@ -21,6 +21,7 @@
 
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
+import 'package:geolocator/geolocator.dart';
 
 import '../constants/app_colors.dart';
 import '../constants/app_icons.dart';
@@ -63,6 +64,9 @@ class _TripSchedulerSheetState extends State<TripSchedulerSheet> {
   bool _startTriggered = false;
 
   bool _isLoading = true;
+  bool _isAtHome = false;
+  bool _isAtCampus = false;
+  bool _isCheckingProximity = true;
 
   @override
   void initState() {
@@ -70,14 +74,103 @@ class _TripSchedulerSheetState extends State<TripSchedulerSheet> {
     if (widget.initialDestination != null) {
       selectedDestination = widget.initialDestination!;
     }
+    _checkProximity();
     if (widget.initialDuration != null) {
       final totalMins = widget.initialDuration!.inMinutes;
       selectedMinutes = totalMins;
       hours = totalMins ~/ 60;
       minutes = totalMins % 60;
-      _isLoading = false;
     } else {
       _loadDefaultDuration();
+    }
+  }
+
+  Future<void> _checkProximity() async {
+    if (!mounted) return;
+    setState(() => _isCheckingProximity = true);
+
+    try {
+      final permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.denied ||
+          permission == LocationPermission.deniedForever) {
+        if (mounted) setState(() => _isCheckingProximity = false);
+        return;
+      }
+      final serviceEnabled = await Geolocator.isLocationServiceEnabled();
+      if (!serviceEnabled) {
+        if (mounted) setState(() => _isCheckingProximity = false);
+        return;
+      }
+
+      // 1. Immediate lookup using last known position for fast feedback
+      final lastPos = await Geolocator.getLastKnownPosition();
+      if (lastPos != null) {
+        await _updateProximityState(lastPos);
+      }
+
+      // 2. Request fresh position with medium accuracy (indoor friendly) and 6s timeout
+      try {
+        final currentPos = await Geolocator.getCurrentPosition(
+          desiredAccuracy: LocationAccuracy.medium,
+          timeLimit: const Duration(seconds: 6),
+        );
+        await _updateProximityState(currentPos);
+      } catch (e) {
+        debugPrint('TripSchedulerSheet: fresh position timeout/error: $e');
+      }
+    } catch (e) {
+      debugPrint('Proximity check error: $e');
+    } finally {
+      if (mounted) {
+        setState(() => _isCheckingProximity = false);
+      }
+    }
+  }
+
+  Future<void> _updateProximityState(Position position) async {
+    final geofence = GeofenceService();
+    final homeTarget = await geofence.resolveTarget('Home');
+    final campusTarget = await geofence.resolveTarget('Campus');
+
+    bool atHome = false;
+    bool atCampus = false;
+
+    if (homeTarget != null) {
+      final dist = Geolocator.distanceBetween(
+        position.latitude,
+        position.longitude,
+        homeTarget.latitude,
+        homeTarget.longitude,
+      );
+      debugPrint(
+        'PROXIMITY CHECK -> user=(${position.latitude}, ${position.longitude}), '
+        'home=(${homeTarget.latitude}, ${homeTarget.longitude}), dist=$dist',
+      );
+      if (dist <= homeTarget.radiusMeters) atHome = true;
+    }
+
+    if (campusTarget != null) {
+      final dist = Geolocator.distanceBetween(
+        position.latitude,
+        position.longitude,
+        campusTarget.latitude,
+        campusTarget.longitude,
+      );
+      if (dist <= campusTarget.radiusMeters) atCampus = true;
+    }
+
+    if (mounted) {
+      setState(() {
+        _isAtHome = atHome;
+        _isAtCampus = atCampus;
+
+        // Auto-unselect if already at destination
+        if (selectedDestination == 'Home' && atHome) {
+          selectedDestination = atCampus ? '' : 'Campus';
+        } else if (selectedDestination == 'Campus' && atCampus) {
+          selectedDestination = atHome ? '' : 'Home';
+        }
+      });
     }
   }
 
@@ -185,6 +278,11 @@ class _TripSchedulerSheetState extends State<TripSchedulerSheet> {
                       label: label,
                       fullWidth: true,
                       selected: isSelected,
+                      enabled: index == 0
+                          ? !_isAtHome
+                          : index == 1
+                          ? !_isAtCampus
+                          : true,
                       iconifyIcon: index == 0
                           ? AppIcons.homeOutline
                           : index == 1
@@ -208,6 +306,31 @@ class _TripSchedulerSheetState extends State<TripSchedulerSheet> {
               }),
             ),
             const SizedBox(height: 8),
+            if (_isAtHome || _isAtCampus)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 12),
+                child: Row(
+                  children: [
+                    const Icon(Icons.info_outline_rounded,
+                        size: 14, color: AppColors.body),
+                    const SizedBox(width: 4),
+                    Expanded(
+                      child: Text(
+                        _isAtHome && _isAtCampus
+                            ? 'You are already at Home and Campus'
+                            : _isAtHome
+                                ? 'You are already at Home'
+                                : 'You are already at Campus',
+                        style: const TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w500,
+                          color: AppColors.body,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             Row(
               children: [
                 const AppIcon.small(
@@ -314,20 +437,42 @@ class _TripSchedulerSheetState extends State<TripSchedulerSheet> {
               child: Container(
                 key: widget.saveButtonKey,
                 decoration: BoxDecoration(
-                  gradient: AppColors.primaryGradient,
+                  gradient: (_isCheckingProximity ||
+                          selectedDestination.isEmpty ||
+                          (selectedDestination == 'Home' && _isAtHome) ||
+                          (selectedDestination == 'Campus' && _isAtCampus))
+                      ? null
+                      : AppColors.primaryGradient,
+                  color: (_isCheckingProximity ||
+                          selectedDestination.isEmpty ||
+                          (selectedDestination == 'Home' && _isAtHome) ||
+                          (selectedDestination == 'Campus' && _isAtCampus))
+                      ? AppColors.border
+                      : null,
                   borderRadius: BorderRadius.circular(12),
                 ),
                 child: ElevatedButton.icon(
-                  onPressed: _handleStartTrip,
-                  icon: const AppIcon.badge(
+                  onPressed: (_isCheckingProximity ||
+                          selectedDestination.isEmpty ||
+                          (selectedDestination == 'Home' && _isAtHome) ||
+                          (selectedDestination == 'Campus' && _isAtCampus))
+                      ? null
+                      : _handleStartTrip,
+                  icon: AppIcon.badge(
                     AppIcons.navigation,
-                    color: Colors.white,
+                    color: (_isCheckingProximity ||
+                            selectedDestination.isEmpty ||
+                            (selectedDestination == 'Home' && _isAtHome) ||
+                            (selectedDestination == 'Campus' && _isAtCampus))
+                        ? AppColors.body
+                        : Colors.white,
                     semanticIcon: Icons.navigation_rounded,
                   ),
                   label: const Text('SAVE TRIP'),
                   style: ElevatedButton.styleFrom(
                     backgroundColor: Colors.transparent,
                     foregroundColor: Colors.white,
+                    disabledForegroundColor: AppColors.body,
                     shadowColor: Colors.transparent,
                     elevation: 0,
                     shape: RoundedRectangleBorder(

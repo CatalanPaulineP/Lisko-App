@@ -542,10 +542,62 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   Future<bool> _startTrip(String selectedDestination, Duration duration) async {
     final canStart = await PermissionService().checkTripRequirements(context);
-    if (canStart) {
-      _executeStartTrip(selectedDestination, duration);
+    if (!canStart) return false;
+
+    // GPS Proximity Guard: Prevent instant-arrival looping
+    try {
+      final service = GeofenceService();
+      final target = await service.resolveTarget(selectedDestination);
+      if (target != null) {
+        Position? position;
+        try {
+          position = await Geolocator.getCurrentPosition(
+            desiredAccuracy: LocationAccuracy.high,
+            timeLimit: const Duration(seconds: 5),
+          );
+        } catch (e) {
+          debugPrint('HomeScreenState: _startTrip GPS timeout, falling back: $e');
+          position = await Geolocator.getLastKnownPosition();
+        }
+
+        if (position != null) {
+          final dist = Geolocator.distanceBetween(
+            position.latitude,
+            position.longitude,
+            target.latitude,
+            target.longitude,
+          );
+
+          if (dist <= target.radiusMeters) {
+            if (mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text(
+                    'You are already at ${target.name}. Please select a different destination.',
+                    style: GoogleFonts.plusJakartaSans(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                      color: Colors.white,
+                    ),
+                  ),
+                  backgroundColor: AppColors.body,
+                  behavior: SnackBarBehavior.floating,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+              );
+            }
+            return false;
+          }
+        }
+      }
+    } catch (e) {
+      debugPrint('Proximity guard check failed: $e');
     }
-    return canStart;
+
+    _executeStartTrip(selectedDestination, duration);
+    return true;
   }
 
   void _startTravelTimer() {

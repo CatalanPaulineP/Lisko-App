@@ -384,6 +384,7 @@ class ChoiceChipWidget extends StatelessWidget {
     this.softSelected = false,
     this.fullWidth = false,
     this.borderRadius = 12.0,
+    this.enabled = true,
   });
 
   final String label;
@@ -394,23 +395,32 @@ class ChoiceChipWidget extends StatelessWidget {
   final bool softSelected;
   final bool fullWidth;
   final double borderRadius;
+  final bool enabled;
 
   @override
   Widget build(BuildContext context) {
-    final bgColor = selected
-        ? (softSelected ? AppColors.primaryContainer : AppColors.primary)
-        : Colors.white;
+    final bgColor = !enabled
+        ? AppColors.border
+        : selected
+            ? (softSelected ? AppColors.primaryContainer : AppColors.primary)
+            : Colors.white;
 
-    final contentColor = selected
-        ? (softSelected ? AppColors.primary : Colors.white)
-        : const Color(0xFF64748B);
+    final contentColor = !enabled
+        ? AppColors.body
+        : selected
+            ? (softSelected ? AppColors.primary : Colors.white)
+            : const Color(0xFF64748B);
 
-    final borderColor = selected ? AppColors.primary : const Color(0xFFE2E8F0);
+    final borderColor = !enabled
+        ? AppColors.border
+        : selected
+            ? AppColors.primary
+            : const Color(0xFFE2E8F0);
 
     return Material(
       color: Colors.transparent,
       child: InkWell(
-        onTap: onTap,
+        onTap: enabled ? onTap : null,
         borderRadius: BorderRadius.circular(borderRadius),
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 150),
